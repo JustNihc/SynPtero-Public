@@ -491,7 +491,7 @@ export default function ControlScreen() {
                     type: 'button',
                     className: 'sp-btn secondary',
                     disabled: busy,
-                    onClick: () => runAction(() => http.post(`${API}/restart`), 'Services restarted.'),
+                    onClick: () => runAction(() => http.post(`${API}/restart`), 'Services restarting cleanly...', { skipRefresh: true }),
                 }, 'Restart All Services')
             )
         ),

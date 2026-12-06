@@ -288,9 +288,13 @@ sync_hosts_loopback() {
 }
 
 schedule_nginx_reload() {
-  # Run AFTER all Laravel/Wings work finishes so the browser receives HTTP 200 cleanly before NGINX switches ports
-  systemd-run --no-block --quiet bash -c 'sleep 2; systemctl reload nginx 2>/dev/null || systemctl restart nginx' </dev/null >/dev/null 2>&1 \
-    || nohup bash -c 'sleep 2; systemctl reload nginx 2>/dev/null || systemctl restart nginx' </dev/null >/dev/null 2>&1 &
+  # Run AFTER all Laravel/config work finishes:
+  # 1) wait 2s so browser receives HTTP 200 cleanly
+  # 2) reload/restart NGINX onto the new port (80 or 443)
+  # 3) reset-failed & restart Wings AFTER NGINX is listening so Wings never crashes on startup
+  local cmd='sleep 2; systemctl reload nginx 2>/dev/null || systemctl restart nginx; sleep 1; systemctl reset-failed wings 2>/dev/null || true; systemctl restart wings 2>/dev/null || true'
+  systemd-run --no-block --quiet bash -c "$cmd" </dev/null >/dev/null 2>&1 \
+    || nohup bash -c "$cmd" </dev/null >/dev/null 2>&1 &
 }
 
 write_nginx_config() {
@@ -366,9 +370,13 @@ obtain_ssl_cert() {
 
 apply_wings_perf_tuning() {
   local comp="${BACKUP_COMPRESSION:-best_speed}"
+  local local_remote="${1:-}"
   local app_url lan_ip
   app_url="$(get_env_var APP_URL)"
   lan_ip="$(detect_lan_ip)"
+  if [[ -z "$local_remote" ]] && grep -qE 'listen[[:space:]]+80' /etc/nginx/sites-enabled/pterodactyl.conf 2>/dev/null; then
+    local_remote="http://127.0.0.1"
+  fi
   [[ -f /etc/pterodactyl/config.yml ]] || return 0
   cd "$PANEL_DIR"
   php -r '
@@ -377,6 +385,7 @@ apply_wings_perf_tuning() {
     $comp = $argv[1];
     $appUrl = $argv[2];
     $lanIp = $argv[3];
+    $localRemote = $argv[4];
     if (!in_array($comp, ["none", "best_speed", "best_compression"], true)) { $comp = "best_speed"; }
     $cfg = Symfony\Component\Yaml\Yaml::parseFile($path);
     if (!is_array($cfg)) { exit(0); }
@@ -388,6 +397,12 @@ apply_wings_perf_tuning() {
       $cfg["api"]["host"] = "127.0.0.1";
       $cfg["api"]["port"] = 8080;
       $cfg["api"]["ssl"]["enabled"] = false;
+    }
+
+    // When NGINX is on Port 80 (HTTP or Edge-SSL tunnel), point Wings remote directly to local http://127.0.0.1
+    // so Wings NEVER fails to boot if playit.gg / Cloudflare / external DNS is reconnecting!
+    if ($localRemote !== "") {
+      $cfg["remote"] = $localRemote;
     }
 
     $cfg["api"]["upload_limit"] = max((int)($cfg["api"]["upload_limit"] ?? 100), 1024);
@@ -405,12 +420,12 @@ apply_wings_perf_tuning() {
     $cfg["allowed_origins"] = array_values(array_unique($origins));
 
     file_put_contents($path, Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2));
-  ' "$comp" "$app_url" "$lan_ip" 2>/dev/null || true
+  ' "$comp" "$app_url" "$lan_ip" "$local_remote" 2>/dev/null || true
   chmod 600 /etc/pterodactyl/config.yml
 }
 
 sync_main_node_and_wings() {
-  local fqdn="$1" scheme="$2" behind_proxy="$3" daemon_port="${4:-443}" update_alias="${5:-}"
+  local fqdn="$1" scheme="$2" behind_proxy="$3" daemon_port="${4:-443}" update_alias="${5:-}" local_remote="${6:-}" defer_restart="${7:-1}"
   cd "$PANEL_DIR"
   php -r '
     require "vendor/autoload.php";
@@ -439,9 +454,12 @@ sync_main_node_and_wings() {
   if [[ -n "$node_id" ]] && valid_uint "$node_id"; then
     mkdir -p /etc/pterodactyl
     php artisan p:node:configuration "$node_id" > /etc/pterodactyl/config.yml
-    apply_wings_perf_tuning
+    apply_wings_perf_tuning "$local_remote"
     chmod 600 /etc/pterodactyl/config.yml
-    systemctl try-restart wings 2>/dev/null || true
+    if [[ "$defer_restart" != "1" ]]; then
+      systemctl reset-failed wings 2>/dev/null || true
+      systemctl restart wings 2>/dev/null || true
+    fi
   fi
 }
 
@@ -731,7 +749,7 @@ cmd_configure_network() {
       set_env_var APP_URL "http://${target_ip}"
       set_env_var SESSION_SECURE_COOKIE "false"
       set_env_var TRUSTED_PROXIES "*"
-      sync_main_node_and_wings "$target_ip" "http" "1" "80" "$target_ip"
+      sync_main_node_and_wings "$target_ip" "http" "1" "80" "$target_ip" "http://127.0.0.1" 1
       save_state_var FORWARDING_MODE "ip-http"
       save_state_var PANEL_DOMAIN "$target_ip"
       save_state_var SSL_MODE "none"
@@ -753,7 +771,7 @@ cmd_configure_network() {
       else
         sync_hosts_loopback "$domain"
       fi
-      sync_main_node_and_wings "$domain" "http" "1" "80" "$domain"
+      sync_main_node_and_wings "$domain" "http" "1" "80" "$domain" "http://127.0.0.1" 1
       save_state_var FORWARDING_MODE "domain-http"
       save_state_var PANEL_DOMAIN "$domain"
       save_state_var SSL_MODE "none"
@@ -798,7 +816,7 @@ cmd_configure_network() {
       else
         sync_hosts_loopback "$domain"
       fi
-      sync_main_node_and_wings "$domain" "https" "1" "443" "$domain"
+      sync_main_node_and_wings "$domain" "https" "1" "443" "$domain" "https://${domain}" 1
       save_state_var FORWARDING_MODE "$mode"
       save_state_var PANEL_DOMAIN "$domain"
       save_state_var SSL_MODE "origin-443"
@@ -846,7 +864,7 @@ EOF
       set_env_var SESSION_SECURE_COOKIE "true"
       set_env_var TRUSTED_PROXIES "*"
       # Sync Wings over the tunnel's HTTPS Port 443 WITHOUT overwriting game server allocation aliases
-      sync_main_node_and_wings "$try_host" "https" "1" "443" ""
+      sync_main_node_and_wings "$try_host" "https" "1" "443" "" "http://127.0.0.1" 0
       save_state_var FORWARDING_MODE "cloudflare-quick"
       save_state_var PANEL_DOMAIN "$try_host"
       save_state_var SSL_MODE "edge-80"
@@ -889,7 +907,7 @@ EOF
       set_env_var APP_URL "https://${domain}"
       set_env_var SESSION_SECURE_COOKIE "true"
       set_env_var TRUSTED_PROXIES "*"
-      sync_main_node_and_wings "$domain" "https" "1" "443" "$domain"
+      sync_main_node_and_wings "$domain" "https" "1" "443" "$domain" "http://127.0.0.1" 1
       save_state_var FORWARDING_MODE "cloudflare-token"
       save_state_var PANEL_DOMAIN "$domain"
       save_state_var SSL_MODE "edge-80"
@@ -912,7 +930,7 @@ EOF
       set_env_var APP_URL "http://${domain}"
       set_env_var SESSION_SECURE_COOKIE "false"
       set_env_var TRUSTED_PROXIES "*"
-      sync_main_node_and_wings "$p_host" "http" "1" "$p_port" "$p_host"
+      sync_main_node_and_wings "$p_host" "http" "1" "$p_port" "$p_host" "http://127.0.0.1" 1
       systemctl enable --now playit 2>/dev/null || true
       save_state_var FORWARDING_MODE "playit-http"
       save_state_var PANEL_DOMAIN "$domain"
@@ -953,7 +971,7 @@ EOF
         set_env_var APP_URL "https://${domain}"
         set_env_var SESSION_SECURE_COOKIE "true"
         set_env_var TRUSTED_PROXIES "*"
-        sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host"
+        sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host" "https://${p_host}" 1
         systemctl enable --now playit 2>/dev/null || true
         save_state_var FORWARDING_MODE "playit-https"
         save_state_var PANEL_DOMAIN "$domain"
@@ -968,7 +986,7 @@ EOF
         set_env_var APP_URL "https://${domain}"
         set_env_var SESSION_SECURE_COOKIE "true"
         set_env_var TRUSTED_PROXIES "*"
-        sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host"
+        sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host" "http://127.0.0.1" 1
         systemctl enable --now playit 2>/dev/null || true
         save_state_var FORWARDING_MODE "playit-https"
         save_state_var PANEL_DOMAIN "$domain"
@@ -1853,7 +1871,8 @@ EOF
   apply_wings_perf_tuning
 
   refresh_panel_cache
-  systemctl try-restart wings 2>/dev/null || true
+  systemctl reset-failed wings 2>/dev/null || true
+  systemctl restart wings 2>/dev/null || true
   systemctl restart nginx 2>/dev/null || true
   echo "=========================================="
   echo "[+] Performance optimization finished at $(date)!"
@@ -2100,8 +2119,10 @@ cmd_cleanup() {
 }
 
 cmd_restart_services() {
-  nohup bash -c "sleep 1 && systemctl restart nginx php${PHP_VERSION}-fpm pteroq && systemctl try-restart wings synptero-tunnel playit" >/dev/null 2>&1 </dev/null &
-  echo "Scheduled restart of NGINX, PHP-FPM, queue worker, Wings, playit.gg, and active tunnel."
+  local cmd="sleep 2; systemctl restart nginx php${PHP_VERSION}-fpm pteroq; systemctl reset-failed wings 2>/dev/null || true; systemctl restart wings 2>/dev/null || true; systemctl try-restart synptero-tunnel playit 2>/dev/null || true"
+  systemd-run --no-block --quiet bash -c "$cmd" </dev/null >/dev/null 2>&1 \
+    || nohup bash -c "$cmd" </dev/null >/dev/null 2>&1 &
+  echo "Scheduled restart of NGINX, PHP-FPM, queue worker, Wings, playit.gg, and active tunnel (takes ~3s)."
 }
 
 cmd_reboot() {

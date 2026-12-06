@@ -757,8 +757,8 @@ export default function ControlScreen() {
                     };
                     runAction(
                         () => http.post(`${API}/network`, payload, LONG_REQ),
-                        'Network forwarding updated. NGINX reloads cleanly in 1 second.',
-                        { skipRefresh: false }
+                        'Network forwarding updated. NGINX switches ports cleanly in 2 seconds.',
+                        { skipRefresh: true }
                     );
                 },
             },

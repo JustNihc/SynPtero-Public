@@ -287,8 +287,14 @@ sync_hosts_loopback() {
   fi
 }
 
+schedule_nginx_reload() {
+  # Run AFTER all Laravel/Wings work finishes so the browser receives HTTP 200 cleanly before NGINX switches ports
+  systemd-run --no-block --quiet bash -c 'sleep 2; systemctl reload nginx 2>/dev/null || systemctl restart nginx' </dev/null >/dev/null 2>&1 \
+    || nohup bash -c 'sleep 2; systemctl reload nginx 2>/dev/null || systemctl restart nginx' </dev/null >/dev/null 2>&1 &
+}
+
 write_nginx_config() {
-  local mode="$1" domain="$2" cert_path="${3:-}" key_path="${4:-}" immediate="${5:-0}" force_https="${6:-off}"
+  local mode="$1" domain="$2" cert_path="${3:-}" key_path="${4:-}" reload_mode="${5:-defer}" force_https="${6:-off}"
   local tpl="${TEMPLATE_DIR}/nginx-http.conf"
   if [[ "$mode" == "ssl" ]]; then
     tpl="${TEMPLATE_DIR}/nginx-ssl.conf"
@@ -325,12 +331,8 @@ write_nginx_config() {
   fi
   rm -f "$bak"
 
-  if [[ "$immediate" == "1" ]]; then
+  if [[ "$reload_mode" == "1" || "$reload_mode" == "now" ]]; then
     systemctl reload nginx 2>/dev/null || systemctl restart nginx
-  else
-    # Delay reload 1s via transient systemd unit so the active browser HTTP response finishes cleanly
-    systemd-run --no-block --quiet bash -c 'sleep 1; systemctl reload nginx 2>/dev/null || systemctl restart nginx' 2>/dev/null \
-      || nohup bash -c 'sleep 1; systemctl reload nginx 2>/dev/null || systemctl restart nginx' >/dev/null 2>&1 </dev/null &
   fi
 }
 
@@ -351,11 +353,11 @@ obtain_ssl_cert() {
   if ss -ltn 2>/dev/null | grep -qE '(:80|\]:80)[[:space:]]'; then
     mkdir -p "${PANEL_DIR}/public/.well-known/acme-challenge"
     chown -R www-data:www-data "${PANEL_DIR}/public/.well-known" 2>/dev/null || true
-    certbot certonly --webroot -w "${PANEL_DIR}/public" --non-interactive --agree-tos \
+    timeout 45 certbot certonly --webroot -w "${PANEL_DIR}/public" --non-interactive --agree-tos \
       -m "$email" -d "$domain" \
       --deploy-hook "systemctl reload nginx || true" >/tmp/synptero-certbot.log 2>&1 || rc=$?
   else
-    certbot certonly --standalone --http-01-port 80 --non-interactive --agree-tos \
+    timeout 45 certbot certonly --standalone --http-01-port 80 --non-interactive --agree-tos \
       -m "$email" -d "$domain" \
       --deploy-hook "systemctl reload nginx || true" >/tmp/synptero-certbot.log 2>&1 || rc=$?
   fi
@@ -734,6 +736,7 @@ cmd_configure_network() {
       save_state_var PANEL_DOMAIN "$target_ip"
       save_state_var SSL_MODE "none"
       refresh_panel_cache
+      schedule_nginx_reload
       echo "HTTP (Port 80) active at http://${target_ip} — Wings proxied cleanly over Port 80."
       ;;
 
@@ -755,6 +758,7 @@ cmd_configure_network() {
       save_state_var PANEL_DOMAIN "$domain"
       save_state_var SSL_MODE "none"
       refresh_panel_cache
+      schedule_nginx_reload
       echo "HTTP (Port 80) active at http://${domain} — Wings proxied cleanly over Port 80."
       ;;
 
@@ -800,6 +804,7 @@ cmd_configure_network() {
       save_state_var SSL_MODE "origin-443"
       save_state_var DEFAULT_EMAIL "$email"
       refresh_panel_cache
+      schedule_nginx_reload
       echo "HTTPS (Port 443 ONLY, valid ${ssl_src} SSL) active at https://${domain} — Wings proxied cleanly over Port 443."
       ;;
 
@@ -889,6 +894,7 @@ EOF
       save_state_var PANEL_DOMAIN "$domain"
       save_state_var SSL_MODE "edge-80"
       refresh_panel_cache
+      schedule_nginx_reload
       echo "Cloudflare Tunnel active at https://${domain} (valid Cloudflare edge SSL on 443 -> local Port 80, Wings proxied cleanly)."
       ;;
 
@@ -912,6 +918,7 @@ EOF
       save_state_var PANEL_DOMAIN "$domain"
       save_state_var SSL_MODE "none"
       refresh_panel_cache
+      schedule_nginx_reload
       echo "playit.gg HTTP (Port 80 ONLY) active at http://${domain} — point playit tunnel to 127.0.0.1:80 (Panel + Wings proxied together)."
       ;;
 
@@ -952,6 +959,7 @@ EOF
         save_state_var PANEL_DOMAIN "$domain"
         save_state_var SSL_MODE "origin-443"
         refresh_panel_cache
+        schedule_nginx_reload
         echo "playit.gg HTTPS (Port 443 ONLY, valid ${ssl_src} SSL) active at https://${domain} — point playit TCP/HTTPS tunnel to 127.0.0.1:443 (Panel + Wings proxied together)."
       else
         # Edge SSL mode (e.g. playit.plus Web Tunnel terminating valid SSL at edge -> local Port 80)
@@ -966,6 +974,7 @@ EOF
         save_state_var PANEL_DOMAIN "$domain"
         save_state_var SSL_MODE "edge-80"
         refresh_panel_cache
+        schedule_nginx_reload
         echo "playit.gg Edge-HTTPS active at https://${domain} — point playit Web Tunnel to 127.0.0.1:80 (Panel + Wings WebSockets proxied cleanly over your HTTPS tunnel!)."
       fi
       ;;

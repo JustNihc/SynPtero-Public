@@ -170,9 +170,22 @@ detect_lan_ip() {
 }
 
 detect_public_ip() {
+  local cache="/tmp/synptero-public-ip.cache"
+  if [[ -f "$cache" ]]; then
+    local age now mtime cached_ip
+    now="$(date +%s)"
+    mtime="$(stat -c %Y "$cache" 2>/dev/null || echo 0)"
+    age=$((now - mtime))
+    cached_ip="$(cat "$cache" 2>/dev/null || true)"
+    if [[ "$age" -lt 1800 ]] && valid_ip "$cached_ip"; then
+      echo "$cached_ip"
+      return 0
+    fi
+  fi
   local ip=""
-  ip="$(curl -4 -fsS --max-time 3 https://api.ipify.org 2>/dev/null || curl -4 -fsS --max-time 3 https://ifconfig.me/ip 2>/dev/null || true)"
+  ip="$(curl -4 -fsS --max-time 2 https://api.ipify.org 2>/dev/null || curl -4 -fsS --max-time 2 https://ifconfig.me/ip 2>/dev/null || true)"
   if valid_ip "$ip"; then
+    printf '%s' "$ip" > "$cache" 2>/dev/null || true
     echo "$ip"
   else
     detect_lan_ip
@@ -283,7 +296,8 @@ sync_hosts_loopback() {
     rm -f /tmp/synptero-hosts.tmp
   fi
   if [[ -n "$domain" ]]; then
-    printf '127.0.0.1 %s # synptero-managed\n' "$domain" >> /etc/hosts
+    # Add BOTH IPv4 and IPv6 loopback so PHP/Guzzle never stalls waiting on external AAAA IPv6 DNS lookups!
+    printf '127.0.0.1 %s # synptero-managed\n::1 %s # synptero-managed\n' "$domain" "$domain" >> /etc/hosts
   fi
 }
 
@@ -485,6 +499,9 @@ refresh_panel_cache() {
   cd "$PANEL_DIR"
   php artisan config:clear >/dev/null 2>&1 || true
   php artisan view:clear >/dev/null 2>&1 || true
+  php artisan config:cache >/dev/null 2>&1 || true
+  php artisan view:cache >/dev/null 2>&1 || true
+  php artisan route:cache >/dev/null 2>&1 || php artisan route:clear >/dev/null 2>&1 || true
   php artisan queue:restart >/dev/null 2>&1 || true
   chown -R www-data:www-data "${PANEL_DIR}/storage" "${PANEL_DIR}/bootstrap/cache" 2>/dev/null || true
   chown www-data:www-data "${PANEL_DIR}/.env" 2>/dev/null || true
@@ -623,7 +640,18 @@ cmd_status() {
     fi
   fi
   if [[ "$playit_installed" == "true" ]]; then
-    playit_status_text="$(timeout 3 playit status 2>/dev/null | head -n 25 || true)"
+    local p_cache="/tmp/synptero-playit-status.cache"
+    local p_fresh=0
+    if [[ -f "$p_cache" ]]; then
+      local p_age=$(( $(date +%s) - $(stat -c %Y "$p_cache" 2>/dev/null || echo 0) ))
+      [[ "$p_age" -lt 15 ]] && p_fresh=1
+    fi
+    if [[ "$p_fresh" -eq 1 ]]; then
+      playit_status_text="$(cat "$p_cache" 2>/dev/null || true)"
+    else
+      playit_status_text="$(timeout 1.5 playit status 2>/dev/null | head -n 25 || true)"
+      printf '%s' "$playit_status_text" > "$p_cache" 2>/dev/null || true
+    fi
   fi
 
   php -r '
@@ -1845,6 +1873,8 @@ opcache.interned_strings_buffer = 16
 opcache.max_accelerated_files = 20000
 opcache.validate_timestamps = 1
 opcache.revalidate_freq = 2
+realpath_cache_size = 4096K
+realpath_cache_ttl = 600
 EOF
 
   cat > "/etc/php/${PHP_VERSION}/fpm/pool.d/z-synptero.conf" <<'EOF'
@@ -1869,9 +1899,11 @@ EOF
     local cp="${cur_found#*|}"
     local kp="${cp#*|}"
     cp="${cp%%|*}"
-    write_nginx_config ssl "${cur_host} _" "$cp" "$kp" 1
+    write_nginx_config ssl "${cur_host}" "$cp" "$kp" 1
+    sync_hosts_loopback "$cur_host"
   elif [[ "${FORWARDING_MODE:-ip-http}" == "domain-http" ]]; then
     write_nginx_config http "${cur_host} _" "" "" 1 off
+    sync_hosts_loopback "$cur_host"
   elif [[ "${FORWARDING_MODE:-ip-http}" == "playit-https" || "${FORWARDING_MODE:-ip-http}" == "cloudflare-quick" || "${FORWARDING_MODE:-ip-http}" == "cloudflare-token" ]]; then
     write_nginx_config http "_" "" "" 1 off
   else

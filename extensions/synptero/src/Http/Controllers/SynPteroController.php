@@ -181,21 +181,42 @@ class SynPteroController extends Controller
 
     public function configureNetwork(Request $request): JsonResponse
     {
+        $rawDomain = trim((string) $request->input('domain', ''));
+        $cleanDomain = preg_replace('#^https?://#i', '', $rawDomain) ?? $rawDomain;
+        $cleanDomain = explode('/', $cleanDomain, 2)[0];
+        $cleanDomain = trim($cleanDomain);
+
+        $rawEmail = trim((string) $request->input('email', ''));
+        $request->merge([
+            'domain' => $cleanDomain,
+            'email' => $rawEmail !== '' ? $rawEmail : null,
+            'token' => trim((string) $request->input('token', '')) ?: null,
+            'ssl_mode' => trim((string) $request->input('ssl_mode', '')) ?: null,
+        ]);
+
         $data = $request->validate([
             'mode' => ['required', 'string', 'in:playit-http,playit-https,ip-http,domain-http,domain-https,sslip-https,cloudflare-quick,cloudflare-token'],
             'domain' => ['nullable', 'string', 'max:260', 'regex:/^[A-Za-z0-9.:-]*$/'],
             'email' => ['nullable', 'email', 'max:191'],
             'token' => ['nullable', 'string', 'max:1024', 'regex:/^[A-Za-z0-9._=-]*$/'],
             'behind_proxy' => ['nullable', 'boolean'],
+            'ssl_mode' => ['nullable', 'string', 'in:origin-443,edge-80'],
         ]);
+
+        $mode = $data['mode'];
+        $domainArg = in_array($mode, ['cloudflare-quick', 'sslip-https'], true) ? '' : (string) ($data['domain'] ?? '');
+        $emailArg = in_array($mode, ['domain-https', 'sslip-https', 'playit-https'], true) ? (string) ($data['email'] ?? '') : '';
+        $tokenArg = $mode === 'cloudflare-token' ? (string) ($data['token'] ?? '') : '';
+        $sslModeArg = $mode === 'playit-https' ? (string) ($data['ssl_mode'] ?? 'edge-80') : '';
 
         $res = $this->runCtl([
             'configure-network',
-            $data['mode'],
-            (string) ($data['domain'] ?? ''),
-            (string) ($data['email'] ?? ''),
-            (string) ($data['token'] ?? ''),
+            $mode,
+            $domainArg,
+            $emailArg,
+            $tokenArg,
             ! empty($data['behind_proxy']) ? '1' : '0',
+            $sslModeArg,
         ], 180);
 
         if (! $res['ok']) {
@@ -204,8 +225,57 @@ class SynPteroController extends Controller
             ], 422);
         }
 
+        $newUrl = null;
+        if (preg_match('#https?://[^\s\)]+#', $res['output'], $m)) {
+            $newUrl = rtrim($m[0], '.,;');
+        }
+
         return new JsonResponse([
             'message' => $res['output'] ?: 'Network configuration updated.',
+            'new_url' => $newUrl,
+        ]);
+    }
+
+    public function installSsl(Request $request): JsonResponse
+    {
+        $rawDomain = trim((string) $request->input('domain', ''));
+        $cleanDomain = preg_replace('#^https?://#i', '', $rawDomain) ?? $rawDomain;
+        $cleanDomain = explode('/', $cleanDomain, 2)[0];
+        $cleanDomain = explode(':', $cleanDomain, 2)[0];
+        $request->merge(['domain' => trim($cleanDomain)]);
+
+        $data = $request->validate([
+            'domain' => ['required', 'string', 'max:253', 'regex:/^[A-Za-z0-9.-]+$/'],
+            'certificate' => ['required', 'string', 'max:65535'],
+            'private_key' => ['required', 'string', 'max:65535'],
+        ]);
+
+        $certFile = tempnam(sys_get_temp_dir(), 'spcert_');
+        $keyFile = tempnam(sys_get_temp_dir(), 'spkey_');
+        if ($certFile === false || $keyFile === false) {
+            return new JsonResponse(['message' => 'Failed to create temporary SSL files.'], 500);
+        }
+
+        try {
+            file_put_contents($certFile, str_replace("\r\n", "\n", trim($data['certificate'])) . "\n");
+            file_put_contents($keyFile, str_replace("\r\n", "\n", trim($data['private_key'])) . "\n");
+            @chmod($certFile, 0600);
+            @chmod($keyFile, 0600);
+
+            $res = $this->runCtl(['install-ssl', $data['domain'], $certFile, $keyFile], 30);
+        } finally {
+            @unlink($certFile);
+            @unlink($keyFile);
+        }
+
+        if (! $res['ok']) {
+            return new JsonResponse([
+                'message' => $res['error'] ?: ($res['output'] ?: 'SSL certificate installation failed.'),
+            ], 422);
+        }
+
+        return new JsonResponse([
+            'message' => $res['output'] ?: 'Valid SSL certificate installed.',
         ]);
     }
 

@@ -60,50 +60,50 @@ const MODES = [
     {
         id: 'playit-http',
         title: 'playit.gg Tunnel (HTTP)',
-        badge: 'Recommended / No Port Forward',
-        desc: 'Forward your Panel via playit.gg (e.g. my-panel.gl.at.ply.gg:12345 or custom domain) pointing to local 127.0.0.1:80.',
+        badge: 'Port 80 • No Port Forward',
+        desc: 'HTTP on Port 80 ONLY (Panel + Wings proxied cleanly). Point playit TCP/HTTP tunnel to 127.0.0.1:80.',
     },
     {
         id: 'playit-https',
         title: 'playit.gg Tunnel (HTTPS)',
-        badge: 'HTTPS / Custom or playit Domain',
-        desc: 'Use playit.gg HTTPS tunnel or Cloudflare/playit custom domain pointing to local 127.0.0.1:80.',
+        badge: 'Port 443 SSL or Edge SSL',
+        desc: 'HTTPS via playit.gg (Server valid SSL on Port 443, or playit Web Edge SSL on Port 80). Proxies Wings so consoles never hang on Checking.',
     },
     {
         id: 'ip-http',
         title: 'Direct IP (HTTP)',
-        badge: 'No Domain',
-        desc: 'Expose the panel via http://<IP>. Works immediately on LAN or public IP if port 80 is forwarded.',
+        badge: 'Port 80 • No Domain',
+        desc: 'Strictly Port 80 HTTP at http://<IP>. Panel and Wings share Port 80 cleanly.',
     },
     {
         id: 'sslip-https',
         title: 'Free Auto-Domain (HTTPS)',
-        badge: 'sslip.io + SSL',
-        desc: 'No custom domain needed! Uses <your-ip>.sslip.io with a free Let\'s Encrypt SSL certificate (requires ports 80 & 443 open).',
+        badge: 'Port 443 • Let\'s Encrypt',
+        desc: 'Strictly Port 443 HTTPS via <ip>.sslip.io with a verified Let\'s Encrypt SSL cert (no Port 80 overlap).',
     },
     {
         id: 'cloudflare-quick',
         title: 'Cloudflare Quick Tunnel (HTTPS)',
-        badge: 'Zero Port Forward',
-        desc: 'Instant public https://*.trycloudflare.com URL with no domain and no router port forwarding needed.',
+        badge: 'Edge SSL • Zero Port Forward',
+        desc: 'Instant valid https://*.trycloudflare.com URL with Cloudflare edge SSL & Wings WebSocket proxy built in.',
     },
     {
         id: 'domain-http',
         title: 'Custom Domain (HTTP)',
-        badge: 'HTTP',
-        desc: 'Point your custom domain A record to this server and serve over plain HTTP.',
+        badge: 'Port 80 Only',
+        desc: 'Strictly Port 80 HTTP for your custom domain. Panel and Wings share Port 80.',
     },
     {
         id: 'domain-https',
         title: 'Custom Domain (HTTPS)',
-        badge: 'Let\'s Encrypt SSL',
-        desc: 'Point your custom domain A record here and auto-configure Let\'s Encrypt HTTPS for both Panel and Wings.',
+        badge: 'Port 443 • Valid SSL Required',
+        desc: 'Strictly Port 443 HTTPS (no Port 80 overlap) using Let\'s Encrypt or your uploaded valid SSL cert. Proxies Wings over 443.',
     },
     {
         id: 'cloudflare-token',
         title: 'Custom Domain (Cloudflare Tunnel)',
-        badge: 'HTTPS + Zero Port Forward',
-        desc: 'Use a Cloudflare Zero Trust Tunnel token to serve your custom domain over HTTPS without opening ports 80/443.',
+        badge: 'Edge SSL • Zero Port Forward',
+        desc: 'Cloudflare Zero Trust HTTPS with automatic Wings proxy over Port 443 — zero open router ports.',
     },
 ];
 
@@ -142,12 +142,16 @@ export default function ControlScreen() {
     const [data, setData] = useState(null);
     const [feedback, setFeedback] = useState(null);
 
-    // Tab 1: Network forwarding + playit.gg
+    // Tab 1: Network forwarding + playit.gg + Valid SSL
     const [mode, setMode] = useState('playit-http');
     const [domain, setDomain] = useState('');
     const [sslEmail, setSslEmail] = useState('');
     const [cfToken, setCfToken] = useState('');
     const [behindProxy, setBehindProxy] = useState(false);
+    const [playitSslMode, setPlayitSslMode] = useState('edge-80');
+    const [sslDomain, setSslDomain] = useState('');
+    const [sslCertPem, setSslCertPem] = useState('');
+    const [sslKeyPem, setSslKeyPem] = useState('');
     const [playitSecret, setPlayitSecret] = useState('');
     const [playitClaimUrl, setPlayitClaimUrl] = useState('');
 
@@ -423,15 +427,18 @@ export default function ControlScreen() {
         return () => clearInterval(id);
     }, [updateRunning, tab, fetchUpdateLog]);
 
-    const runAction = async (fn, successFallback) => {
+    const runAction = async (fn, successFallback, opts = {}) => {
         setBusy(true);
         setFeedback(null);
         try {
             const res = await fn();
             const msg = res?.data?.message || successFallback || 'Done.';
-            setFeedback({ type: 'ok', text: msg });
+            const newUrl = res?.data?.new_url || null;
+            setFeedback({ type: 'ok', text: msg, newUrl });
             toast.success(msg);
-            await fetchStatus();
+            if (!opts.skipRefresh) {
+                try { await fetchStatus(); } catch { /* port/scheme may have just switched */ }
+            }
         } catch (err) {
             const msg = err?.response?.data?.message || httpErrorToHuman(err);
             setFeedback({ type: 'err', text: msg });
@@ -509,16 +516,32 @@ export default function ControlScreen() {
         ),
 
         // Feedback banner
-        feedback && h('div', { className: `sp-alert ${feedback.type}` }, feedback.text),
+        feedback && h('div', { className: `sp-alert ${feedback.type}` },
+            h('span', null, feedback.text),
+            feedback.newUrl && h('a', {
+                href: `${feedback.newUrl}/panel/synptero`,
+                target: '_blank',
+                rel: 'noreferrer',
+                className: 'sp-btn sm',
+                style: { marginLeft: '0.75rem', textDecoration: 'none' },
+            }, `Open ${feedback.newUrl} →`)
+        ),
 
         // Top Overview Stats
         h('div', { className: 'sp-grid' },
             h('div', { className: 'sp-card' },
-                h('div', { className: 'sp-stat-label' }, 'Active Panel URL'),
+                h('div', { className: 'sp-stat-label' }, 'Active Panel URL & Port'),
                 h('div', { className: 'sp-stat-val' }, sys.panel_url || (loading ? 'Loading...' : 'Not set')),
                 h('div', { style: { marginTop: '0.4rem', display: 'flex', gap: '0.4rem', flexWrap: 'wrap' } },
-                    h('span', { className: `sp-badge ${sys.panel_scheme === 'https' ? 'ok' : 'warn'}` },
-                        sys.panel_scheme === 'https' ? 'HTTPS Active' : 'HTTP Only'
+                    h('span', { className: `sp-badge ${sys.nginx_port === 443 ? 'ok' : 'warn'}` },
+                        sys.nginx_port === 443 ? 'NGINX Port 443 (HTTPS)' : 'NGINX Port 80 (HTTP)'
+                    ),
+                    sys.ssl_source && sys.ssl_source !== 'none' && h('span', { className: 'sp-badge ok' },
+                        sys.ssl_source === 'custom'
+                            ? 'Valid Custom SSL'
+                            : sys.ssl_source === 'letsencrypt'
+                                ? 'Valid Let\'s Encrypt SSL'
+                                : 'Edge Tunnel SSL'
                     ),
                     sys.ssl_expiry && h('span', { className: 'sp-badge muted' }, `SSL exp: ${sys.ssl_expiry}`)
                 )
@@ -700,8 +723,16 @@ export default function ControlScreen() {
                         className: `sp-mode${mode === m.id ? ' selected' : ''}`,
                         onClick: () => {
                             setMode(m.id);
-                            if (m.id === 'ip-http') setDomain(sys.lan_ip || sys.public_ip || '');
-                            if (m.id === 'sslip-https' && sys.sslip_domain) setDomain(sys.sslip_domain);
+                            setFeedback(null);
+                            if (m.id === 'ip-http') {
+                                setDomain(sys.lan_ip || sys.public_ip || '');
+                            } else if (m.id === 'sslip-https' && sys.sslip_domain) {
+                                setDomain(sys.sslip_domain);
+                            } else if (m.id === 'domain-http' || m.id === 'domain-https' || m.id === 'cloudflare-token') {
+                                const cleaned = (domain || '').replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
+                                if (/^\d+\.\d+\.\d+\.\d+$/.test(cleaned)) setDomain('');
+                                else setDomain(cleaned);
+                            }
                         },
                     },
                         h('div', { className: 'sp-mode-title' },
@@ -715,40 +746,55 @@ export default function ControlScreen() {
             h('form', {
                 onSubmit: (e) => {
                     e.preventDefault();
+                    const cleanedDomain = domain.trim().replace(/^https?:\/\//i, '').split('/')[0];
+                    const payload = {
+                        mode,
+                        domain: (mode === 'cloudflare-quick' || mode === 'sslip-https') ? '' : cleanedDomain,
+                        email: (mode === 'domain-https' || mode === 'sslip-https' || (mode === 'playit-https' && playitSslMode === 'origin-443')) ? sslEmail.trim() : '',
+                        token: mode === 'cloudflare-token' ? cfToken.trim() : '',
+                        behind_proxy: (mode === 'domain-http' || mode === 'domain-https') ? behindProxy : false,
+                        ssl_mode: mode === 'playit-https' ? playitSslMode : '',
+                    };
                     runAction(
-                        () => http.post(`${API}/network`, {
-                            mode,
-                            domain: domain.trim(),
-                            email: sslEmail.trim(),
-                            token: cfToken.trim(),
-                            behind_proxy: behindProxy,
-                        }, LONG_REQ),
-                        'Network forwarding updated.'
+                        () => http.post(`${API}/network`, payload, LONG_REQ),
+                        'Network forwarding updated. NGINX reloads cleanly in 1 second.',
+                        { skipRefresh: false }
                     );
                 },
             },
                 h('div', { className: 'sp-form-row' },
                     (mode === 'playit-http' || mode === 'playit-https') && h('div', { className: 'sp-field' },
-                        h('label', null, 'playit.gg Panel Address (host:port or custom domain — without http://)'),
+                        h('label', null, 'playit.gg Panel Address (host or host:port — https:// stripped automatically)'),
                         h('input', {
                             className: 'sp-input',
                             required: true,
                             value: domain,
-                            placeholder: 'my-panel.gl.at.ply.gg:12345 or panel.yourdomain.com',
+                            placeholder: mode === 'playit-https' ? 'synptero.playit.plus or panel.yourdomain.com' : 'my-panel.gl.at.ply.gg:12345',
                             onChange: (e) => setDomain(e.target.value),
                         })
                     ),
+                    (mode === 'playit-https') && h('div', { className: 'sp-field' },
+                        h('label', null, 'playit.gg SSL Mode (Port 443 vs Port 80)'),
+                        h('select', {
+                            className: 'sp-input',
+                            value: playitSslMode,
+                            onChange: (e) => setPlayitSslMode(e.target.value),
+                        },
+                            h('option', { value: 'edge-80' }, 'Edge SSL (playit.plus / Web Tunnel terminates SSL -> local Port 80)'),
+                            h('option', { value: 'origin-443' }, 'Valid Server SSL on Port 443 ONLY (point playit TCP/HTTPS -> 127.0.0.1:443)')
+                        )
+                    ),
                     (mode === 'ip-http') && h('div', { className: 'sp-field' },
-                        h('label', null, 'Server IP (Public IP for outside access, or LAN IP)'),
+                        h('label', null, 'Server IP (Port 80 HTTP — Public IP or LAN IP)'),
                         h('input', {
                             className: 'sp-input',
                             value: domain,
-                            placeholder: sys.public_ip || sys.lan_ip || '127.0.0.1',
+                            placeholder: sys.lan_ip || sys.public_ip || '127.0.0.1',
                             onChange: (e) => setDomain(e.target.value),
                         })
                     ),
                     (mode === 'sslip-https') && h('div', { className: 'sp-field' },
-                        h('label', null, 'Automatic Free Domain (read-only)'),
+                        h('label', null, 'Automatic Free Domain (Port 443 HTTPS)'),
                         h('input', {
                             className: 'sp-input',
                             value: sys.sslip_domain || '',
@@ -765,8 +811,8 @@ export default function ControlScreen() {
                             onChange: (e) => setDomain(e.target.value),
                         })
                     ),
-                    (mode === 'domain-https' || mode === 'sslip-https') && h('div', { className: 'sp-field' },
-                        h('label', null, 'Email for Let\'s Encrypt SSL'),
+                    (mode === 'domain-https' || mode === 'sslip-https' || (mode === 'playit-https' && playitSslMode === 'origin-443')) && h('div', { className: 'sp-field' },
+                        h('label', null, 'Email for Let\'s Encrypt SSL (skipped if Custom SSL installed below)'),
                         h('input', {
                             className: 'sp-input',
                             type: 'email',
@@ -793,17 +839,18 @@ export default function ControlScreen() {
                         checked: behindProxy,
                         onChange: (e) => setBehindProxy(e.target.checked),
                     }),
-                    'Behind a reverse proxy (e.g. Cloudflare Orange Cloud / NGINX Proxy Manager)'
+                    'Behind an external reverse proxy (e.g. Cloudflare Orange Cloud / NGINX Proxy Manager)'
                 ),
                 (mode === 'playit-http' || mode === 'playit-https') && h('div', { className: 'sp-alert info' },
-                    'In your playit.gg dashboard, point your Panel tunnel to local address ',
-                    h('strong', null, '127.0.0.1:80'),
-                    '. For game servers (Minecraft, etc.), add TCP/UDP tunnels pointing to ',
-                    h('strong', null, '127.0.0.1:<server_port>'),
-                    ' — every port 1025–65535 is already allocated on main node!'
+                    mode === 'playit-https' && playitSslMode === 'origin-443'
+                        ? 'Origin SSL Mode (Port 443 ONLY): Install a valid SSL cert below (or ensure Let\'s Encrypt can reach port 80), then point your playit.gg TCP/TLS tunnel to 127.0.0.1:443. Both Panel and Wings WebSockets are served together on Port 443!'
+                        : 'Edge/HTTP Mode (Port 80 ONLY): Point your playit.gg Panel tunnel to local 127.0.0.1:80. Both Panel and Wings WebSockets are proxied automatically through NGINX so servers connect immediately (never stuck on Checking)!'
+                ),
+                (mode === 'domain-https' || mode === 'sslip-https') && h('div', { className: 'sp-alert info' },
+                    'Strict Port 443 Mode: NGINX listens ONLY on Port 443 (zero Port 80 overlap) and requires a valid SSL certificate (auto Let\'s Encrypt or Custom SSL uploaded below). Wings is proxied over Port 443 automatically.'
                 ),
                 mode === 'cloudflare-quick' && h('div', { className: 'sp-alert info' },
-                    'Tip: Cloudflare Quick Tunnel creates an instant free HTTPS URL for the Panel with zero router setup. Note that game server ports and live Wings consoles still use your public IP or a custom Cloudflare Tunnel hostname.'
+                    'Cloudflare Quick Tunnel provides valid Cloudflare HTTPS on Port 443 -> local Port 80 and automatically proxies Wings WebSockets so server statuses & consoles load cleanly.'
                 ),
                 h('div', { className: 'sp-actions' },
                     h('button', { type: 'submit', className: 'sp-btn', disabled: busy },
@@ -811,7 +858,73 @@ export default function ControlScreen() {
                     )
                 )
             )
-        )),
+            ),
+
+            // Valid Custom SSL Certificate Upload Card (Port 443)
+            h('div', { className: 'sp-card' },
+                h('h3', null, 'Valid SSL Certificate Manager (For Port 443 HTTPS)'),
+                h('p', { className: 'sp-desc' },
+                    'HTTPS on Port 443 strictly requires a valid SSL certificate. Let\'s Encrypt works automatically if port 80 is reachable; otherwise paste any valid PEM certificate & private key here (Cloudflare Origin Cert, ZeroSSL, or purchased SSL) — validated with OpenSSL before saving.'
+                ),
+                h('form', {
+                    onSubmit: (e) => {
+                        e.preventDefault();
+                        runAction(async () => {
+                            const res = await http.post(`${API}/ssl`, {
+                                domain: (sslDomain || domain).trim(),
+                                certificate: sslCertPem.trim(),
+                                private_key: sslKeyPem.trim(),
+                            });
+                            setSslCertPem('');
+                            setSslKeyPem('');
+                            return res;
+                        }, 'Valid SSL certificate installed.');
+                    },
+                },
+                    h('div', { className: 'sp-form-row' },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Domain Name for Certificate'),
+                            h('input', {
+                                className: 'sp-input',
+                                required: true,
+                                value: sslDomain || domain.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0],
+                                placeholder: 'panel.yourdomain.com',
+                                onChange: (e) => setSslDomain(e.target.value),
+                            })
+                        )
+                    ),
+                    h('div', { className: 'sp-form-row' },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Fullchain Certificate (PEM — -----BEGIN CERTIFICATE-----)'),
+                            h('textarea', {
+                                className: 'sp-input',
+                                rows: 4,
+                                required: true,
+                                value: sslCertPem,
+                                placeholder: '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----',
+                                onChange: (e) => setSslCertPem(e.target.value),
+                                style: { fontFamily: 'monospace', fontSize: '0.78rem' },
+                            })
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Private Key (PEM — -----BEGIN PRIVATE KEY-----)'),
+                            h('textarea', {
+                                className: 'sp-input',
+                                rows: 4,
+                                required: true,
+                                value: sslKeyPem,
+                                placeholder: '-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----',
+                                onChange: (e) => setSslKeyPem(e.target.value),
+                                style: { fontFamily: 'monospace', fontSize: '0.78rem' },
+                            })
+                        )
+                    ),
+                    h('div', { className: 'sp-actions' },
+                        h('button', { type: 'submit', className: 'sp-btn secondary', disabled: busy || !sslCertPem.trim() || !sslKeyPem.trim() }, 'Validate & Install SSL Certificate')
+                    )
+                )
+            )
+        ),
 
         // =====================================================================
         // TAB 2: Account & Panel Settings (Change Admin Email/User/Pass + Mail + APP_KEY)

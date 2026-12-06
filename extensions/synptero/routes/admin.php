@@ -8,6 +8,7 @@ use SynPtero\Http\Controllers\SynPteroController;
 // Mounted at /api/admin/extensions/synptero (root administrators only)
 Route::get('/status', [SynPteroController::class, 'status']);
 Route::post('/network', [SynPteroController::class, 'configureNetwork']);
+Route::post('/ssl', [SynPteroController::class, 'installSsl']);
 Route::post('/playit', [SynPteroController::class, 'managePlayit']);
 Route::post('/account', [SynPteroController::class, 'updateAccount']);
 Route::post('/users', [SynPteroController::class, 'createUser']);

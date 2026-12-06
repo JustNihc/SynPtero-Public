@@ -9,6 +9,7 @@ set -Eeuo pipefail
 PANEL_DIR="/var/www/pterodactyl"
 STATE_DIR="/etc/synptero"
 STATE_FILE="${STATE_DIR}/state.env"
+SSL_DIR="${STATE_DIR}/ssl"
 TEMPLATE_DIR="${STATE_DIR}/templates"
 TUNNEL_ENV="${STATE_DIR}/tunnel.env"
 TUNNEL_LOG="/var/log/synptero-tunnel.log"
@@ -237,54 +238,156 @@ stop_tunnel() {
   systemctl daemon-reload
 }
 
+sanitize_host() {
+  local v="${1:-}"
+  v="${v#http://}"
+  v="${v#https://}"
+  v="${v%%/*}"
+  v="$(echo "$v" | tr -d ' \t\r\n')"
+  echo "$v"
+}
+
+validate_ssl_pair() {
+  local cert="$1" key="$2"
+  [[ -f "$cert" && -f "$key" ]] || return 1
+  openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || return 1
+  openssl pkey -in "$key" -noout >/dev/null 2>&1 || return 1
+  local c_pub k_pub
+  c_pub="$(openssl x509 -in "$cert" -pubkey -noout 2>/dev/null || true)"
+  k_pub="$(openssl pkey -in "$key" -pubout 2>/dev/null || true)"
+  [[ -n "$c_pub" && "$c_pub" == "$k_pub" ]] || return 1
+}
+
+find_valid_ssl_cert() {
+  local domain="$1"
+  local c_cert="${SSL_DIR}/${domain}/fullchain.pem"
+  local c_key="${SSL_DIR}/${domain}/privkey.pem"
+  if validate_ssl_pair "$c_cert" "$c_key"; then
+    echo "custom|${c_cert}|${c_key}"
+    return 0
+  fi
+  local le_cert="/etc/letsencrypt/live/${domain}/fullchain.pem"
+  local le_key="/etc/letsencrypt/live/${domain}/privkey.pem"
+  if validate_ssl_pair "$le_cert" "$le_key"; then
+    echo "letsencrypt|${le_cert}|${le_key}"
+    return 0
+  fi
+  return 1
+}
+
+sync_hosts_loopback() {
+  local domain="${1:-}"
+  if [[ -f /etc/hosts ]]; then
+    grep -v '# synptero-managed' /etc/hosts > /tmp/synptero-hosts.tmp 2>/dev/null || true
+    cat /tmp/synptero-hosts.tmp > /etc/hosts
+    rm -f /tmp/synptero-hosts.tmp
+  fi
+  if [[ -n "$domain" ]]; then
+    printf '127.0.0.1 %s # synptero-managed\n' "$domain" >> /etc/hosts
+  fi
+}
+
 write_nginx_config() {
-  local mode="$1" domain="$2"
+  local mode="$1" domain="$2" cert_path="${3:-}" key_path="${4:-}" immediate="${5:-0}" force_https="${6:-off}"
   local tpl="${TEMPLATE_DIR}/nginx-http.conf"
-  [[ "$mode" == "ssl" ]] && tpl="${TEMPLATE_DIR}/nginx-ssl.conf"
+  if [[ "$mode" == "ssl" ]]; then
+    tpl="${TEMPLATE_DIR}/nginx-ssl.conf"
+    [[ -n "$cert_path" && -n "$key_path" ]] || die "HTTPS on Port 443 requires a valid SSL certificate and private key."
+    validate_ssl_pair "$cert_path" "$key_path" || die "SSL certificate/key pair is invalid, expired, or mismatched."
+  fi
   [[ -f "$tpl" ]] || tpl="${REPO_DIR}/templates/$(basename "$tpl")"
   [[ -f "$tpl" ]] || die "NGINX template not found: $tpl"
 
   rm -f /etc/nginx/sites-enabled/default
+  local bak="/tmp/synptero-nginx.bak"
+  if [[ -f /etc/nginx/sites-available/pterodactyl.conf ]]; then
+    cp -f /etc/nginx/sites-available/pterodactyl.conf "$bak"
+  else
+    rm -f "$bak"
+  fi
+
   sed -e "s|__DOMAIN__|${domain}|g" \
       -e "s|__PHP_VERSION__|${PHP_VERSION}|g" \
       -e "s|__PANEL_DIR__|${PANEL_DIR}|g" \
+      -e "s|__SSL_CERT__|${cert_path}|g" \
+      -e "s|__SSL_KEY__|${key_path}|g" \
+      -e "s|__FORCE_HTTPS__|${force_https}|g" \
       "$tpl" > /etc/nginx/sites-available/pterodactyl.conf
   ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
-  nginx -t >/dev/null
-  systemctl restart nginx
+
+  local test_out=""
+  if ! test_out="$(nginx -t 2>&1)"; then
+    if [[ -f "$bak" ]]; then
+      cp -f "$bak" /etc/nginx/sites-available/pterodactyl.conf
+      rm -f "$bak"
+    fi
+    die "NGINX config test failed (previous config restored): ${test_out}"
+  fi
+  rm -f "$bak"
+
+  if [[ "$immediate" == "1" ]]; then
+    systemctl reload nginx 2>/dev/null || systemctl restart nginx
+  else
+    # Delay reload 1s via transient systemd unit so the active browser HTTP response finishes cleanly
+    systemd-run --no-block --quiet bash -c 'sleep 1; systemctl reload nginx 2>/dev/null || systemctl restart nginx' 2>/dev/null \
+      || nohup bash -c 'sleep 1; systemctl reload nginx 2>/dev/null || systemctl restart nginx' >/dev/null 2>&1 </dev/null &
+  fi
 }
 
 obtain_ssl_cert() {
   local domain="$1" email="$2"
+  local found=""
+  if found="$(find_valid_ssl_cert "$domain")"; then
+    return 0
+  fi
   command -v certbot >/dev/null 2>&1 || {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q
     apt-get -y -q install certbot
   }
-  if [[ -f "/etc/letsencrypt/live/${domain}/fullchain.pem" && -f "/etc/letsencrypt/live/${domain}/privkey.pem" ]]; then
-    return 0
-  fi
-  systemctl stop nginx 2>/dev/null || true
+
   local rc=0
-  certbot certonly --standalone --non-interactive --agree-tos \
-    -m "$email" -d "$domain" \
-    --pre-hook "systemctl stop nginx || true" \
-    --post-hook "systemctl start nginx || true; systemctl try-restart wings || true" || rc=$?
-  systemctl start nginx 2>/dev/null || true
+  # Never stop NGINX! Use --webroot if NGINX is on port 80, or --standalone on port 80 if NGINX is strictly on port 443.
+  if ss -ltn 2>/dev/null | grep -qE '(:80|\]:80)[[:space:]]'; then
+    mkdir -p "${PANEL_DIR}/public/.well-known/acme-challenge"
+    chown -R www-data:www-data "${PANEL_DIR}/public/.well-known" 2>/dev/null || true
+    certbot certonly --webroot -w "${PANEL_DIR}/public" --non-interactive --agree-tos \
+      -m "$email" -d "$domain" \
+      --deploy-hook "systemctl reload nginx || true" >/tmp/synptero-certbot.log 2>&1 || rc=$?
+  else
+    certbot certonly --standalone --http-01-port 80 --non-interactive --agree-tos \
+      -m "$email" -d "$domain" \
+      --deploy-hook "systemctl reload nginx || true" >/tmp/synptero-certbot.log 2>&1 || rc=$?
+  fi
   return "$rc"
 }
 
 apply_wings_perf_tuning() {
   local comp="${BACKUP_COMPRESSION:-best_speed}"
+  local app_url lan_ip
+  app_url="$(get_env_var APP_URL)"
+  lan_ip="$(detect_lan_ip)"
   [[ -f /etc/pterodactyl/config.yml ]] || return 0
   cd "$PANEL_DIR"
   php -r '
     require "vendor/autoload.php";
     $path = "/etc/pterodactyl/config.yml";
     $comp = $argv[1];
+    $appUrl = $argv[2];
+    $lanIp = $argv[3];
     if (!in_array($comp, ["none", "best_speed", "best_compression"], true)) { $comp = "best_speed"; }
     $cfg = Symfony\Component\Yaml\Yaml::parseFile($path);
     if (!is_array($cfg)) { exit(0); }
+
+    // Always bind Wings locally on 127.0.0.1:8080 (plain HTTP) whenever proxied through NGINX on port 80/443
+    // so Wings NEVER collides with NGINX ports 80/443 and NEVER fails due to missing Wings TLS certs.
+    $port = (int)($cfg["api"]["port"] ?? 8080);
+    if ($port === 80 || $port === 443 || empty($cfg["api"]["ssl"]["enabled"])) {
+      $cfg["api"]["host"] = "127.0.0.1";
+      $cfg["api"]["port"] = 8080;
+      $cfg["api"]["ssl"]["enabled"] = false;
+    }
+
     $cfg["api"]["upload_limit"] = max((int)($cfg["api"]["upload_limit"] ?? 100), 1024);
     $cfg["system"]["disk_check_interval"] = 300;
     $cfg["system"]["check_permissions_on_boot"] = false;
@@ -292,13 +395,20 @@ apply_wings_perf_tuning() {
     $cfg["system"]["backups"]["write_limit"] = 0;
     $cfg["system"]["backups"]["compression_level"] = $comp;
     $cfg["remote_query"]["timeout"] = 60;
+    $cfg["allow_cors_private_network"] = true;
+
+    $origins = ["*"];
+    if ($appUrl !== "") { array_unshift($origins, rtrim($appUrl, "/")); }
+    if ($lanIp !== "") { $origins[] = "http://" . $lanIp; }
+    $cfg["allowed_origins"] = array_values(array_unique($origins));
+
     file_put_contents($path, Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2));
-  ' "$comp" 2>/dev/null || true
+  ' "$comp" "$app_url" "$lan_ip" 2>/dev/null || true
   chmod 600 /etc/pterodactyl/config.yml
 }
 
 sync_main_node_and_wings() {
-  local fqdn="$1" scheme="$2" behind_proxy="$3" update_alias="${4:-}"
+  local fqdn="$1" scheme="$2" behind_proxy="$3" daemon_port="${4:-443}" update_alias="${5:-}"
   cd "$PANEL_DIR"
   php -r '
     require "vendor/autoload.php";
@@ -310,14 +420,15 @@ sync_main_node_and_wings() {
     $node->fqdn = $argv[1];
     $node->scheme = $argv[2];
     $node->behind_proxy = ($argv[3] === "1");
+    $node->daemonListen = (int)$argv[4];
     $node->save();
-    if (!empty($argv[4])) {
+    if (!empty($argv[5])) {
       Pterodactyl\Models\Allocation::query()
         ->where("node_id", $node->id)
-        ->update(["ip_alias" => $argv[4]]);
+        ->update(["ip_alias" => $argv[5]]);
     }
     echo $node->id;
-  ' "$fqdn" "$scheme" "$behind_proxy" "$update_alias" > /tmp/synptero-node-id.tmp || true
+  ' "$fqdn" "$scheme" "$behind_proxy" "$daemon_port" "$update_alias" > /tmp/synptero-node-id.tmp || true
 
   local node_id
   node_id="$(cat /tmp/synptero-node-id.tmp 2>/dev/null || true)"
@@ -357,15 +468,26 @@ cmd_status() {
   public_ip="$(detect_public_ip)"
   sslip_domain="${public_ip//./-}.sslip.io"
 
-  local domain="" scheme="http"
+  local domain="" scheme="http" ssl_source="none" nginx_port="80"
   if [[ "$panel_url" =~ ^(https?)://([^/:]+) ]]; then
     scheme="${BASH_REMATCH[1]}"
     domain="${BASH_REMATCH[2]}"
   fi
 
-  if [[ -n "$domain" && -f "/etc/letsencrypt/live/${domain}/fullchain.pem" ]]; then
+  if grep -qE 'listen[[:space:]]+443' /etc/nginx/sites-enabled/pterodactyl.conf 2>/dev/null; then
+    nginx_port="443"
+  fi
+
+  local found_ssl=""
+  if [[ -n "$domain" ]] && found_ssl="$(find_valid_ssl_cert "$domain" 2>/dev/null)"; then
     ssl_active="true"
-    ssl_expiry="$(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/${domain}/fullchain.pem" 2>/dev/null | cut -d= -f2 || true)"
+    ssl_source="${found_ssl%%|*}"
+    local cert_f="${found_ssl#*|}"
+    cert_f="${cert_f%%|*}"
+    ssl_expiry="$(openssl x509 -enddate -noout -in "$cert_f" 2>/dev/null | cut -d= -f2 || true)"
+  elif [[ "$scheme" == "https" && ( "${FORWARDING_MODE:-}" == "playit-https" || "${FORWARDING_MODE:-}" == "cloudflare-quick" || "${FORWARDING_MODE:-}" == "cloudflare-token" ) ]]; then
+    ssl_active="true"
+    ssl_source="edge"
   fi
 
   if [[ -f "$TUNNEL_LOG" ]]; then
@@ -528,6 +650,8 @@ cmd_status() {
       ],
       "eggs_importing" => ($argv[47] === "true"),
       "files_job_running" => ($argv[48] === "true"),
+      "ssl_source" => $argv[49],
+      "nginx_port" => (int)$argv[50],
     ];
     echo json_encode($out, JSON_UNESCAPED_SLASHES);
   ' \
@@ -542,16 +666,53 @@ cmd_status() {
     "$mail_driver" "$mail_host" "$mail_port" "$mail_user" "$mail_enc" "$mail_from" \
     "$ufw_status" "$ufw_rules" \
     "$(service_state playit)" "$playit_installed" "$playit_claimed" "$playit_claim_url" "$playit_claim_pending" "$playit_status_text" \
-    "$eggs_running" "$files_running"
+    "$eggs_running" "$files_running" "$ssl_source" "$nginx_port"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: install-ssl <domain> <cert_file> <key_file>
+#   Validates & installs a trusted/custom SSL certificate (e.g. Cloudflare Origin,
+#   ZeroSSL, or commercial cert) under /etc/synptero/ssl/<domain>/.
+# -----------------------------------------------------------------------------
+cmd_install_ssl() {
+  local domain cert_file key_file
+  domain="$(sanitize_host "${1:-}")"
+  domain="${domain%%:*}"
+  cert_file="${2:-}"
+  key_file="${3:-}"
+  trap 'rm -f "$cert_file" "$key_file"' EXIT
+
+  valid_domain "$domain" || die "Please enter a valid domain name (e.g. panel.example.com)."
+  [[ -f "$cert_file" && -f "$key_file" ]] || die "Certificate and private key files are required."
+
+  openssl x509 -in "$cert_file" -noout >/dev/null 2>&1 || die "Invalid SSL certificate PEM format."
+  openssl x509 -in "$cert_file" -noout -checkend 0 >/dev/null 2>&1 || die "This SSL certificate is already expired."
+  openssl pkey -in "$key_file" -noout >/dev/null 2>&1 || die "Invalid SSL private key PEM format."
+  validate_ssl_pair "$cert_file" "$key_file" || die "SSL certificate and private key do not match."
+
+  mkdir -p "${SSL_DIR}/${domain}"
+  chmod 700 "$SSL_DIR" "${SSL_DIR}/${domain}"
+  install -o root -g root -m 644 "$cert_file" "${SSL_DIR}/${domain}/fullchain.pem"
+  install -o root -g root -m 600 "$key_file" "${SSL_DIR}/${domain}/privkey.pem"
+
+  local exp
+  exp="$(openssl x509 -enddate -noout -in "${SSL_DIR}/${domain}/fullchain.pem" 2>/dev/null | cut -d= -f2 || echo unknown)"
+  echo "Installed valid SSL certificate for ${domain} (expires: ${exp}). You can now enable HTTPS on Port 443."
 }
 
 # -----------------------------------------------------------------------------
 # Subcommand: configure-network
-#   synptero-ctl configure-network <mode> <domain> <email> <token> <behind_proxy>
+#   synptero-ctl configure-network <mode> <domain> <email> <token> <behind_proxy> [ssl_mode]
+#   Strict port separation:
+#     - HTTP modes listen strictly on Port 80 ONLY (no Port 443 overlap)
+#     - Origin-HTTPS modes listen strictly on Port 443 ONLY with verified valid SSL (no Port 80 overlap)
+#     - Wings is reverse-proxied through NGINX (127.0.0.1:8080) on EVERY mode so "Checking" never hangs
 # -----------------------------------------------------------------------------
 cmd_configure_network() {
-  local mode="${1:-}" domain="${2:-}" email="${3:-}" token="${4:-}" behind_proxy="${5:-0}"
+  local mode="${1:-}" raw_domain="${2:-}" email="${3:-}" token="${4:-}" behind_proxy="${5:-0}" ssl_mode="${6:-}"
   [[ "$behind_proxy" == "1" ]] || behind_proxy="0"
+  local domain
+  domain="$(sanitize_host "$raw_domain")"
 
   local lan_ip public_ip
   lan_ip="$(detect_lan_ip)"
@@ -559,70 +720,94 @@ cmd_configure_network() {
 
   case "$mode" in
     ip-http)
-      local target_ip="${domain:-$public_ip}"
+      local target_ip="${domain%%:*}"
       [[ -n "$target_ip" ]] || target_ip="$lan_ip"
       valid_domain_or_ip "$target_ip" || die "Invalid IP or hostname: $target_ip"
       stop_tunnel
-      write_nginx_config http "_"
+      sync_hosts_loopback ""
+      write_nginx_config http "_" "" "" 0
       set_env_var APP_URL "http://${target_ip}"
       set_env_var SESSION_SECURE_COOKIE "false"
-      set_env_var TRUSTED_PROXIES ""
-      sync_main_node_and_wings "$target_ip" "http" "0" "$target_ip"
+      set_env_var TRUSTED_PROXIES "*"
+      sync_main_node_and_wings "$target_ip" "http" "1" "80" "$target_ip"
       save_state_var FORWARDING_MODE "ip-http"
       save_state_var PANEL_DOMAIN "$target_ip"
+      save_state_var SSL_MODE "none"
       refresh_panel_cache
-      echo "Panel is now reachable at http://${target_ip}"
+      echo "HTTP (Port 80) active at http://${target_ip} — Wings proxied cleanly over Port 80."
       ;;
 
     domain-http)
+      domain="${domain%%:*}"
       valid_domain "$domain" || die "Please enter a valid domain name (e.g. panel.example.com)."
       stop_tunnel
-      write_nginx_config http "$domain"
+      write_nginx_config http "${domain} _" "" "" 0
       set_env_var APP_URL "http://${domain}"
       set_env_var SESSION_SECURE_COOKIE "false"
+      set_env_var TRUSTED_PROXIES "*"
       if [[ "$behind_proxy" == "1" ]]; then
-        set_env_var TRUSTED_PROXIES "*"
+        sync_hosts_loopback ""
       else
-        set_env_var TRUSTED_PROXIES ""
+        sync_hosts_loopback "$domain"
       fi
-      sync_main_node_and_wings "$domain" "http" "$behind_proxy" "$domain"
+      sync_main_node_and_wings "$domain" "http" "1" "80" "$domain"
       save_state_var FORWARDING_MODE "domain-http"
       save_state_var PANEL_DOMAIN "$domain"
+      save_state_var SSL_MODE "none"
       refresh_panel_cache
-      echo "Panel is now configured on http://${domain}"
+      echo "HTTP (Port 80) active at http://${domain} — Wings proxied cleanly over Port 80."
       ;;
 
     domain-https|sslip-https)
       if [[ "$mode" == "sslip-https" ]]; then
         valid_ip "$public_ip" || die "Could not detect a valid public IPv4 address for sslip.io."
         domain="${public_ip//./-}.sslip.io"
+      else
+        domain="${domain%%:*}"
       fi
       valid_domain "$domain" || die "Please enter a valid domain name (e.g. panel.example.com)."
       [[ -n "$email" ]] || email="$(get_env_var APP_SERVICE_AUTHOR)"
       valid_email "$email" || email="$DEFAULT_EMAIL"
 
       stop_tunnel
-      obtain_ssl_cert "$domain" "$email" || die "Let's Encrypt failed for ${domain}. Make sure DNS points to ${public_ip} and ports 80 & 443 are forwarded/open."
-      write_nginx_config ssl "$domain"
+      local found_ssl="" cert_path="" key_path="" ssl_src=""
+      if ! found_ssl="$(find_valid_ssl_cert "$domain" 2>/dev/null)"; then
+        if ! obtain_ssl_cert "$domain" "$email"; then
+          local cb_err
+          cb_err="$(tail -n 8 /tmp/synptero-certbot.log 2>/dev/null | tr '\n' ' ' || true)"
+          die "No valid SSL certificate found for ${domain} and Let's Encrypt verification failed (make sure DNS points to ${public_ip} and port 80 is reachable, OR install a valid Custom SSL certificate below). Details: ${cb_err}"
+        fi
+        found_ssl="$(find_valid_ssl_cert "$domain" 2>/dev/null)" \
+          || die "SSL certificate validation failed for ${domain}. Please install a valid certificate."
+      fi
+      ssl_src="${found_ssl%%|*}"
+      cert_path="${found_ssl#*|}"
+      key_path="${cert_path#*|}"
+      cert_path="${cert_path%%|*}"
+
+      write_nginx_config ssl "${domain} _" "$cert_path" "$key_path" 0
       set_env_var APP_URL "https://${domain}"
       set_env_var SESSION_SECURE_COOKIE "true"
+      set_env_var TRUSTED_PROXIES "*"
       if [[ "$behind_proxy" == "1" ]]; then
-        set_env_var TRUSTED_PROXIES "*"
+        sync_hosts_loopback ""
       else
-        set_env_var TRUSTED_PROXIES ""
+        sync_hosts_loopback "$domain"
       fi
-      sync_main_node_and_wings "$domain" "https" "$behind_proxy" "$domain"
+      sync_main_node_and_wings "$domain" "https" "1" "443" "$domain"
       save_state_var FORWARDING_MODE "$mode"
       save_state_var PANEL_DOMAIN "$domain"
+      save_state_var SSL_MODE "origin-443"
       save_state_var DEFAULT_EMAIL "$email"
       refresh_panel_cache
-      echo "Panel is now secured with HTTPS at https://${domain}"
+      echo "HTTPS (Port 443 ONLY, valid ${ssl_src} SSL) active at https://${domain} — Wings proxied cleanly over Port 443."
       ;;
 
     cloudflare-quick)
       ensure_cloudflared
       stop_tunnel
-      write_nginx_config http "_"
+      sync_hosts_loopback ""
+      write_nginx_config http "_" "" "" 1 on
       rm -f "$TUNNEL_LOG"
       touch "$TUNNEL_LOG"
       cat > /etc/systemd/system/synptero-tunnel.service <<EOF
@@ -651,21 +836,27 @@ EOF
       done
       [[ -n "$try_url" ]] || die "Cloudflare Quick Tunnel started but did not return a public URL within 20s. Check ${TUNNEL_LOG}."
 
+      local try_host="${try_url#https://}"
       set_env_var APP_URL "$try_url"
       set_env_var SESSION_SECURE_COOKIE "true"
       set_env_var TRUSTED_PROXIES "*"
+      # Sync Wings over the tunnel's HTTPS Port 443 WITHOUT overwriting game server allocation aliases
+      sync_main_node_and_wings "$try_host" "https" "1" "443" ""
       save_state_var FORWARDING_MODE "cloudflare-quick"
-      save_state_var PANEL_DOMAIN "${try_url#https://}"
+      save_state_var PANEL_DOMAIN "$try_host"
+      save_state_var SSL_MODE "edge-80"
       refresh_panel_cache
-      echo "Cloudflare Quick Tunnel active: ${try_url}"
+      echo "Cloudflare Quick Tunnel active: ${try_url} (valid Cloudflare edge SSL on 443 -> local Port 80, Wings proxied cleanly)."
       ;;
 
     cloudflare-token)
+      domain="${domain%%:*}"
       valid_domain "$domain" || die "Please enter the custom domain configured in Cloudflare Zero Trust (e.g. panel.example.com)."
       valid_token "$token" || die "Invalid Cloudflare Tunnel token."
       ensure_cloudflared
       stop_tunnel
-      write_nginx_config http "${domain} _"
+      sync_hosts_loopback ""
+      write_nginx_config http "${domain} _" "" "" 0 on
 
       mkdir -p "$STATE_DIR"
       printf 'TUNNEL_TOKEN=%s\n' "$token" > "$TUNNEL_ENV"
@@ -693,31 +884,90 @@ EOF
       set_env_var APP_URL "https://${domain}"
       set_env_var SESSION_SECURE_COOKIE "true"
       set_env_var TRUSTED_PROXIES "*"
-      sync_main_node_and_wings "$domain" "https" "1" "$domain"
+      sync_main_node_and_wings "$domain" "https" "1" "443" "$domain"
       save_state_var FORWARDING_MODE "cloudflare-token"
       save_state_var PANEL_DOMAIN "$domain"
+      save_state_var SSL_MODE "edge-80"
       refresh_panel_cache
-      echo "Cloudflare Tunnel active for https://${domain}"
+      echo "Cloudflare Tunnel active at https://${domain} (valid Cloudflare edge SSL on 443 -> local Port 80, Wings proxied cleanly)."
       ;;
 
-    playit-http|playit-https)
+    playit-http)
       valid_host_port "$domain" || die "Enter your playit.gg tunnel address (e.g. my-panel.gl.at.ply.gg:12345 or custom domain)."
       ensure_playit
       stop_tunnel
-      write_nginx_config http "_"
-      local p_scheme="http" p_secure="false"
-      if [[ "$mode" == "playit-https" ]]; then
-        p_scheme="https"
-        p_secure="true"
+      sync_hosts_loopback ""
+      local p_host="${domain%%:*}" p_port="80"
+      if [[ "$domain" == *:* ]]; then
+        p_port="${domain##*:}"
+        valid_port "$p_port" || die "Invalid port in playit address: ${p_port}"
       fi
-      set_env_var APP_URL "${p_scheme}://${domain}"
-      set_env_var SESSION_SECURE_COOKIE "$p_secure"
+      write_nginx_config http "_" "" "" 0
+      set_env_var APP_URL "http://${domain}"
+      set_env_var SESSION_SECURE_COOKIE "false"
       set_env_var TRUSTED_PROXIES "*"
+      sync_main_node_and_wings "$p_host" "http" "1" "$p_port" "$p_host"
       systemctl enable --now playit 2>/dev/null || true
-      save_state_var FORWARDING_MODE "$mode"
+      save_state_var FORWARDING_MODE "playit-http"
       save_state_var PANEL_DOMAIN "$domain"
+      save_state_var SSL_MODE "none"
       refresh_panel_cache
-      echo "Panel configured for playit.gg at ${p_scheme}://${domain} (point your playit.gg tunnel to local 127.0.0.1:80)."
+      echo "playit.gg HTTP (Port 80 ONLY) active at http://${domain} — point playit tunnel to 127.0.0.1:80 (Panel + Wings proxied together)."
+      ;;
+
+    playit-https)
+      valid_host_port "$domain" || die "Enter your playit.gg HTTPS domain (e.g. synptero.playit.plus or panel.yourdomain.com)."
+      ensure_playit
+      stop_tunnel
+      local p_host="${domain%%:*}" p_port="443"
+      if [[ "$domain" == *:* ]]; then
+        p_port="${domain##*:}"
+        valid_port "$p_port" || die "Invalid port in playit address: ${p_port}"
+      fi
+      [[ -n "$ssl_mode" ]] || ssl_mode="edge-80"
+
+      if [[ "$ssl_mode" == "origin-443" ]]; then
+        [[ -n "$email" ]] || email="$(get_env_var APP_SERVICE_AUTHOR)"
+        valid_email "$email" || email="$DEFAULT_EMAIL"
+        local found_ssl="" cert_path="" key_path="" ssl_src=""
+        if ! found_ssl="$(find_valid_ssl_cert "$p_host" 2>/dev/null)"; then
+          if ! obtain_ssl_cert "$p_host" "$email"; then
+            die "No valid SSL certificate found for ${p_host} for Port 443 Origin SSL. Either install a valid Custom SSL cert below, or switch playit SSL mode to Edge SSL (playit Web Tunnel -> local Port 80)."
+          fi
+          found_ssl="$(find_valid_ssl_cert "$p_host" 2>/dev/null)" \
+            || die "Valid SSL certificate required for ${p_host} on Port 443."
+        fi
+        ssl_src="${found_ssl%%|*}"
+        cert_path="${found_ssl#*|}"
+        key_path="${cert_path#*|}"
+        cert_path="${cert_path%%|*}"
+        write_nginx_config ssl "${p_host} _" "$cert_path" "$key_path" 0
+        sync_hosts_loopback "$p_host"
+        set_env_var APP_URL "https://${domain}"
+        set_env_var SESSION_SECURE_COOKIE "true"
+        set_env_var TRUSTED_PROXIES "*"
+        sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host"
+        systemctl enable --now playit 2>/dev/null || true
+        save_state_var FORWARDING_MODE "playit-https"
+        save_state_var PANEL_DOMAIN "$domain"
+        save_state_var SSL_MODE "origin-443"
+        refresh_panel_cache
+        echo "playit.gg HTTPS (Port 443 ONLY, valid ${ssl_src} SSL) active at https://${domain} — point playit TCP/HTTPS tunnel to 127.0.0.1:443 (Panel + Wings proxied together)."
+      else
+        # Edge SSL mode (e.g. playit.plus Web Tunnel terminating valid SSL at edge -> local Port 80)
+        sync_hosts_loopback ""
+        write_nginx_config http "_" "" "" 0 on
+        set_env_var APP_URL "https://${domain}"
+        set_env_var SESSION_SECURE_COOKIE "true"
+        set_env_var TRUSTED_PROXIES "*"
+        sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host"
+        systemctl enable --now playit 2>/dev/null || true
+        save_state_var FORWARDING_MODE "playit-https"
+        save_state_var PANEL_DOMAIN "$domain"
+        save_state_var SSL_MODE "edge-80"
+        refresh_panel_cache
+        echo "playit.gg Edge-HTTPS active at https://${domain} — point playit Web Tunnel to 127.0.0.1:80 (Panel + Wings WebSockets proxied cleanly over your HTTPS tunnel!)."
+      fi
       ;;
 
     *)
@@ -1361,24 +1611,22 @@ run_update_job() {
   if [[ "$target" == "all" || "$target" == "extensions" ]]; then
     if [[ -d "${REPO_DIR}/.git" ]]; then
       echo "--> Pulling latest SynPtero repo..."
-      cur_branch="$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'main')"
-      [[ -n "$cur_branch" && "$cur_branch" != "HEAD" ]] || cur_branch="main"
       if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" pull --ff-only 2>/dev/null; then
         fetched=0
-        if GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch origin "$cur_branch" 2>/dev/null; then
+        if GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch origin main 2>/dev/null; then
           fetched=1
         else
           cur_url="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
           if [[ "$cur_url" == *@github.com/* ]]; then
             clean_url="https://github.com/${cur_url#*@github.com/}"
-            if GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch "$clean_url" "$cur_branch" 2>/dev/null; then
+            if GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch "$clean_url" main 2>/dev/null; then
               git -C "$REPO_DIR" remote set-url origin "$clean_url"
-              GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch origin "$cur_branch" 2>/dev/null && fetched=1 || true
+              GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch origin main 2>/dev/null && fetched=1 || true
             fi
           fi
         fi
         if [[ "$fetched" -eq 1 ]]; then
-          git -C "$REPO_DIR" reset --hard "origin/${cur_branch}"
+          git -C "$REPO_DIR" reset --hard origin/main
         else
           echo "[!] git sync skipped (check repo auth/network)."
         fi
@@ -1570,12 +1818,19 @@ EOF
     cp -f "${REPO_DIR}/templates/"*.conf "$TEMPLATE_DIR/" 2>/dev/null || true
   fi
   local cur_domain="${PANEL_DOMAIN:-_}"
-  if [[ "${FORWARDING_MODE:-ip-http}" == "domain-https" || "${FORWARDING_MODE:-ip-http}" == "sslip-https" ]]; then
-    write_nginx_config ssl "$cur_domain"
+  local cur_host="${cur_domain%%:*}"
+  local cur_found=""
+  if [[ ( "${FORWARDING_MODE:-ip-http}" == "domain-https" || "${FORWARDING_MODE:-ip-http}" == "sslip-https" || ( "${FORWARDING_MODE:-ip-http}" == "playit-https" && "${SSL_MODE:-}" == "origin-443" ) ) ]] && cur_found="$(find_valid_ssl_cert "$cur_host" 2>/dev/null)"; then
+    local cp="${cur_found#*|}"
+    local kp="${cp#*|}"
+    cp="${cp%%|*}"
+    write_nginx_config ssl "${cur_host} _" "$cp" "$kp" 1
   elif [[ "${FORWARDING_MODE:-ip-http}" == "domain-http" ]]; then
-    write_nginx_config http "$cur_domain"
+    write_nginx_config http "${cur_host} _" "" "" 1 off
+  elif [[ "${FORWARDING_MODE:-ip-http}" == "playit-https" || "${FORWARDING_MODE:-ip-http}" == "cloudflare-quick" || "${FORWARDING_MODE:-ip-http}" == "cloudflare-token" ]]; then
+    write_nginx_config http "_" "" "" 1 on
   else
-    write_nginx_config http "_"
+    write_nginx_config http "_" "" "" 1 off
   fi
 
   echo "--> Tuning Wings (1GB upload, disk check 300s, boot perm scan off, backup compression=${comp})..."
@@ -1855,6 +2110,7 @@ shift || true
 case "$SUBCMD" in
   status)                cmd_status ;;
   configure-network)     cmd_configure_network "$@" ;;
+  install-ssl)           cmd_install_ssl "$@" ;;
   update-settings)       cmd_update_settings "$@" ;;
   update-mail)           cmd_update_mail "$@" ;;
   rotate-db-password)    cmd_rotate_db_password "$@" ;;

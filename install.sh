@@ -436,6 +436,7 @@ EOF
   sed -e "s|__DOMAIN__|_|g" \
       -e "s|__PHP_VERSION__|${PHP_VERSION}|g" \
       -e "s|__PANEL_DIR__|${PANEL_DIR}|g" \
+      -e "s|__FORCE_HTTPS__|off|g" \
       "${STATE_DIR}/templates/nginx-http.conf" > /etc/nginx/sites-available/pterodactyl.conf
   ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
   nginx -t
@@ -450,6 +451,7 @@ install_extensions() {
   step "Phase 5/8 - Installing SynPtero Admin Control Center"
   cd "$PANEL_DIR"
   mkdir -p "${PANEL_DIR}/extensions" "${PANEL_DIR}/public/assets/extensions"
+
 
   if [[ -d "${SCRIPT_DIR}/extensions/synptero" ]]; then
     info "Installing & enabling SynPtero Control Admin Tab..."
@@ -534,23 +536,25 @@ EOF
     --fqdn="$INITIAL_HOST" \
     --scheme="http" \
     --public=1 \
-    --proxy=0 \
+    --proxy=1 \
     --maintenance=0 \
     --maxMemory="$mem" \
     --overallocateMemory=-1 \
     --maxDisk="$disk" \
     --overallocateDisk=-1 \
     --uploadSize=1024 \
-    --daemonListeningPort=8080 \
+    --daemonListeningPort=80 \
     --daemonSFTPPort=2022 \
     --daemonBase=/var/lib/pterodactyl/volumes
 
   MAIN_NODE_ID="$(mariadb -N -B -u root "$DB_NAME" -e "SELECT id FROM nodes WHERE name='main node' ORDER BY id DESC LIMIT 1")"
   [[ -n "$MAIN_NODE_ID" ]] || die "Failed to create 'main node'."
 
-  php artisan p:node:configuration "$MAIN_NODE_ID" > /etc/pterodactyl/config.yml
-  chmod 600 /etc/pterodactyl/config.yml
-  systemctl restart wings
+  /usr/local/sbin/synptero-ctl sync-wings "$MAIN_NODE_ID" >/dev/null || {
+    php artisan p:node:configuration "$MAIN_NODE_ID" > /etc/pterodactyl/config.yml
+    chmod 600 /etc/pterodactyl/config.yml
+    systemctl restart wings
+  }
 
   info "Allocating fast common ports preset (~160 game/web/proxy ports) to 'main node'..."
   /usr/local/sbin/synptero-ctl allocate-preset "$MAIN_NODE_ID" "0.0.0.0" "$INITIAL_HOST" 1

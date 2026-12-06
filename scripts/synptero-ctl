@@ -1,0 +1,1894 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  synptero-ctl - Privileged control helper for SynPtero Admin Panel & CLI
+#  Installed at: /usr/local/sbin/synptero-ctl (root:root, 0755)
+#  Invoked by www-data via /etc/sudoers.d/synptero or directly by root.
+# =============================================================================
+set -Eeuo pipefail
+
+PANEL_DIR="/var/www/pterodactyl"
+STATE_DIR="/etc/synptero"
+STATE_FILE="${STATE_DIR}/state.env"
+TEMPLATE_DIR="${STATE_DIR}/templates"
+TUNNEL_ENV="${STATE_DIR}/tunnel.env"
+TUNNEL_LOG="/var/log/synptero-tunnel.log"
+PLAYIT_TOML="/etc/playit/playit.toml"
+PLAYIT_CLAIM_FILE="${STATE_DIR}/playit-claim.url"
+PLAYIT_CLAIM_LOCK="/run/synptero-playit-claim.lock"
+UPDATE_LOG="/var/log/synptero-update.log"
+INSTALL_LOG="/var/log/synptero-install.log"
+UPDATE_LOCK="/run/synptero-update.lock"
+EGGS_LOG="/var/log/synptero-eggs.log"
+EGGS_LOCK="/run/synptero-eggs.lock"
+FILES_LOG="/var/log/synptero-files.log"
+FILES_LOCK="/run/synptero-files.lock"
+EGG_IMPORTER="/usr/local/sbin/synptero-import-eggs.php"
+PHP_VERSION="8.3"
+FALLBACK_PANEL_VERSION="v2.0.0-beta.4"
+
+# Load saved state if present
+if [[ -f "$STATE_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$STATE_FILE"
+fi
+REPO_DIR="${REPO_DIR:-/opt/SynPtero}"
+DEFAULT_EMAIL="${DEFAULT_EMAIL:-admin@example.com}"
+DB_HOST_USER="${DB_HOST_USER:-pterodactyl}"
+DB_HOST_PASSWORD="${DB_HOST_PASSWORD:-admin}"
+
+# -----------------------------------------------------------------------------
+# Helpers & strict input validators
+# -----------------------------------------------------------------------------
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+valid_domain_or_ip() {
+  local v="$1"
+  [[ -n "$v" && ${#v} -le 253 ]] || return 1
+  [[ "$v" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]
+}
+
+valid_host_port() {
+  local v="$1"
+  [[ -n "$v" && ${#v} -le 260 ]] || return 1
+  [[ "$v" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$ ]]
+}
+
+valid_playit_secret() {
+  [[ -n "$1" && ${#1} -ge 16 && ${#1} -le 256 && "$1" =~ ^[A-Za-z0-9_-]+$ ]]
+}
+
+valid_domain() {
+  local v="$1"
+  valid_domain_or_ip "$v" || return 1
+  [[ "$v" == *.* ]] || return 1
+  [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+valid_ip() {
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+}
+
+valid_email() {
+  [[ "$1" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]
+}
+
+valid_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( "$1" >= 1 && "$1" <= 65535 ))
+}
+
+valid_port_spec() {
+  [[ "$1" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]]
+}
+
+valid_int() {
+  [[ "$1" =~ ^-?[0-9]+$ ]]
+}
+
+valid_uint() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+valid_token() {
+  [[ -n "$1" && ${#1} -le 1024 && "$1" =~ ^[A-Za-z0-9._=-]+$ ]]
+}
+
+valid_name() {
+  [[ -n "$1" && ${#1} -le 120 && "$1" =~ ^[A-Za-z0-9\ _().-]+$ ]]
+}
+
+valid_db_user() {
+  [[ -n "$1" && ${#1} -le 32 && "$1" =~ ^[A-Za-z0-9_]+$ ]]
+}
+
+valid_timezone() {
+  [[ -n "$1" && ${#1} -le 64 && "$1" =~ ^[A-Za-z0-9/_+-]+$ ]]
+}
+
+valid_uuid() {
+  [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
+valid_rel_path() {
+  local p="$1"
+  [[ -n "$p" && ${#p} -le 255 ]] || return 1
+  [[ "$p" != /* && "$p" != *".."* ]] || return 1
+  [[ "$p" =~ ^[A-Za-z0-9._/\ -]+$ ]]
+}
+
+save_state_var() {
+  local key="$1" val="$2"
+  mkdir -p "$STATE_DIR"
+  touch "$STATE_FILE"
+  chmod 640 "$STATE_FILE"
+  local tmp
+  tmp="$(mktemp)"
+  grep -v "^${key}=" "$STATE_FILE" > "$tmp" || true
+  printf '%s=%q\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$STATE_FILE"
+  chmod 640 "$STATE_FILE"
+}
+
+set_env_var() {
+  local key="$1" val="$2" file="${PANEL_DIR}/.env"
+  [[ -f "$file" ]] || die "Panel .env not found at $file"
+  php -r '
+    $file = $argv[1]; $key = $argv[2];
+    $val = str_replace(["\r", "\n"], "", $argv[3]);
+    $content = file_get_contents($file);
+    $needsQuotes = preg_match("/[\s#\"'\''=]/", $val) === 1;
+    $formatted = $needsQuotes ? "\"" . addcslashes($val, "\"\\") . "\"" : $val;
+    $line = $key . "=" . $formatted;
+    if (preg_match("/^" . preg_quote($key, "/") . "=.*/m", $content)) {
+      $content = preg_replace("/^" . preg_quote($key, "/") . "=.*/m", str_replace(["\\", "$"], ["\\\\", "\\$"], $line), $content, 1);
+    } else {
+      $content = rtrim($content, "\r\n") . "\n" . $line . "\n";
+    }
+    file_put_contents($file, $content);
+  ' "$file" "$key" "$val"
+  chown www-data:www-data "$file" 2>/dev/null || true
+  chmod 640 "$file" 2>/dev/null || true
+}
+
+get_env_var() {
+  local key="$1" file="${PANEL_DIR}/.env"
+  [[ -f "$file" ]] || return 0
+  php -r '
+    $file = $argv[1]; $key = $argv[2];
+    foreach (file($file, FILE_IGNORE_NEW_LINES) as $line) {
+      if (str_starts_with($line, $key . "=")) {
+        $v = substr($line, strlen($key) + 1);
+        echo trim($v, " \t\"'\''");
+        break;
+      }
+    }
+  ' "$file" "$key"
+}
+
+detect_lan_ip() {
+  hostname -I 2>/dev/null | awk '{print $1}' || echo "127.0.0.1"
+}
+
+detect_public_ip() {
+  local ip=""
+  ip="$(curl -4 -fsS --max-time 3 https://api.ipify.org 2>/dev/null || curl -4 -fsS --max-time 3 https://ifconfig.me/ip 2>/dev/null || true)"
+  if valid_ip "$ip"; then
+    echo "$ip"
+  else
+    detect_lan_ip
+  fi
+}
+
+service_state() {
+  local svc="$1"
+  if systemctl is-active --quiet "$svc" 2>/dev/null; then
+    echo "active"
+  elif systemctl is-failed --quiet "$svc" 2>/dev/null; then
+    echo "failed"
+  elif systemctl list-unit-files "${svc}.service" 2>/dev/null | grep -q "$svc"; then
+    echo "inactive"
+  else
+    echo "not-installed"
+  fi
+}
+
+ensure_cloudflared() {
+  if command -v cloudflared >/dev/null 2>&1; then
+    return 0
+  fi
+  local arch="amd64"
+  case "$(uname -m)" in
+    x86_64)        arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) die "Unsupported architecture for cloudflared: $(uname -m)" ;;
+  esac
+  curl -fL --retry 3 -o /usr/local/bin/cloudflared \
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}"
+  chmod 755 /usr/local/bin/cloudflared
+}
+
+ensure_playit() {
+  if command -v playit >/dev/null 2>&1; then
+    return 0
+  fi
+  export DEBIAN_FRONTEND=noninteractive
+  curl -fsSL https://playit-cloud.github.io/ppa/key.gpg | gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/playit.gpg
+  echo "deb [signed-by=/etc/apt/trusted.gpg.d/playit.gpg] https://playit-cloud.github.io/ppa/data ./" > /etc/apt/sources.list.d/playit-cloud.list
+  apt-get update -q
+  apt-get -y -q install playit
+  systemctl enable playit 2>/dev/null || true
+}
+
+write_playit_secret() {
+  local secret="$1"
+  mkdir -p /etc/playit
+  printf 'secret_key = "%s"\n' "$secret" > "$PLAYIT_TOML"
+  if id -u playit >/dev/null 2>&1; then
+    chown -R playit:playit /etc/playit
+  fi
+  chmod 600 "$PLAYIT_TOML"
+  rm -f "$PLAYIT_CLAIM_FILE" "$PLAYIT_CLAIM_LOCK"
+  systemctl enable --now playit 2>/dev/null || true
+  systemctl restart playit 2>/dev/null || true
+}
+
+stop_tunnel() {
+  systemctl disable --now synptero-tunnel 2>/dev/null || true
+  rm -f /etc/systemd/system/synptero-tunnel.service "$TUNNEL_ENV"
+  systemctl daemon-reload
+}
+
+write_nginx_config() {
+  local mode="$1" domain="$2"
+  local tpl="${TEMPLATE_DIR}/nginx-http.conf"
+  [[ "$mode" == "ssl" ]] && tpl="${TEMPLATE_DIR}/nginx-ssl.conf"
+  [[ -f "$tpl" ]] || tpl="${REPO_DIR}/templates/$(basename "$tpl")"
+  [[ -f "$tpl" ]] || die "NGINX template not found: $tpl"
+
+  rm -f /etc/nginx/sites-enabled/default
+  sed -e "s|__DOMAIN__|${domain}|g" \
+      -e "s|__PHP_VERSION__|${PHP_VERSION}|g" \
+      -e "s|__PANEL_DIR__|${PANEL_DIR}|g" \
+      "$tpl" > /etc/nginx/sites-available/pterodactyl.conf
+  ln -sf /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
+  nginx -t >/dev/null
+  systemctl restart nginx
+}
+
+obtain_ssl_cert() {
+  local domain="$1" email="$2"
+  command -v certbot >/dev/null 2>&1 || {
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -q
+    apt-get -y -q install certbot
+  }
+  if [[ -f "/etc/letsencrypt/live/${domain}/fullchain.pem" && -f "/etc/letsencrypt/live/${domain}/privkey.pem" ]]; then
+    return 0
+  fi
+  systemctl stop nginx 2>/dev/null || true
+  local rc=0
+  certbot certonly --standalone --non-interactive --agree-tos \
+    -m "$email" -d "$domain" \
+    --pre-hook "systemctl stop nginx || true" \
+    --post-hook "systemctl start nginx || true; systemctl try-restart wings || true" || rc=$?
+  systemctl start nginx 2>/dev/null || true
+  return "$rc"
+}
+
+apply_wings_perf_tuning() {
+  local comp="${BACKUP_COMPRESSION:-best_speed}"
+  [[ -f /etc/pterodactyl/config.yml ]] || return 0
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $path = "/etc/pterodactyl/config.yml";
+    $comp = $argv[1];
+    if (!in_array($comp, ["none", "best_speed", "best_compression"], true)) { $comp = "best_speed"; }
+    $cfg = Symfony\Component\Yaml\Yaml::parseFile($path);
+    if (!is_array($cfg)) { exit(0); }
+    $cfg["api"]["upload_limit"] = max((int)($cfg["api"]["upload_limit"] ?? 100), 1024);
+    $cfg["system"]["disk_check_interval"] = 300;
+    $cfg["system"]["check_permissions_on_boot"] = false;
+    $cfg["system"]["sftp"]["max_connections_per_user"] = 64;
+    $cfg["system"]["backups"]["write_limit"] = 0;
+    $cfg["system"]["backups"]["compression_level"] = $comp;
+    $cfg["remote_query"]["timeout"] = 60;
+    file_put_contents($path, Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2));
+  ' "$comp" 2>/dev/null || true
+  chmod 600 /etc/pterodactyl/config.yml
+}
+
+sync_main_node_and_wings() {
+  local fqdn="$1" scheme="$2" behind_proxy="$3" update_alias="${4:-}"
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $node = Pterodactyl\Models\Node::query()->where("name", "main node")->first()
+      ?? Pterodactyl\Models\Node::query()->orderBy("id")->first();
+    if (!$node) { exit(0); }
+    $node->fqdn = $argv[1];
+    $node->scheme = $argv[2];
+    $node->behind_proxy = ($argv[3] === "1");
+    $node->save();
+    if (!empty($argv[4])) {
+      Pterodactyl\Models\Allocation::query()
+        ->where("node_id", $node->id)
+        ->update(["ip_alias" => $argv[4]]);
+    }
+    echo $node->id;
+  ' "$fqdn" "$scheme" "$behind_proxy" "$update_alias" > /tmp/synptero-node-id.tmp || true
+
+  local node_id
+  node_id="$(cat /tmp/synptero-node-id.tmp 2>/dev/null || true)"
+  rm -f /tmp/synptero-node-id.tmp
+
+  if [[ -n "$node_id" ]] && valid_uint "$node_id"; then
+    mkdir -p /etc/pterodactyl
+    php artisan p:node:configuration "$node_id" > /etc/pterodactyl/config.yml
+    apply_wings_perf_tuning
+    chmod 600 /etc/pterodactyl/config.yml
+    systemctl try-restart wings 2>/dev/null || true
+  fi
+}
+
+refresh_panel_cache() {
+  cd "$PANEL_DIR"
+  php artisan config:clear >/dev/null 2>&1 || true
+  php artisan view:clear >/dev/null 2>&1 || true
+  php artisan queue:restart >/dev/null 2>&1 || true
+  chown -R www-data:www-data "${PANEL_DIR}/storage" "${PANEL_DIR}/bootstrap/cache" 2>/dev/null || true
+  chown www-data:www-data "${PANEL_DIR}/.env" 2>/dev/null || true
+  chmod 640 "${PANEL_DIR}/.env" 2>/dev/null || true
+}
+
+fix_panel_log_perms() {
+  chown -R www-data:www-data "${PANEL_DIR}/storage" "${PANEL_DIR}/bootstrap/cache" 2>/dev/null || true
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: status
+# -----------------------------------------------------------------------------
+cmd_status() {
+  local panel_url lan_ip public_ip sslip_domain panel_version wings_version
+  local tunnel_url="" ssl_active="false" ssl_expiry="" update_running="false"
+  panel_url="$(get_env_var APP_URL)"
+  lan_ip="$(detect_lan_ip)"
+  public_ip="$(detect_public_ip)"
+  sslip_domain="${public_ip//./-}.sslip.io"
+
+  local domain="" scheme="http"
+  if [[ "$panel_url" =~ ^(https?)://([^/:]+) ]]; then
+    scheme="${BASH_REMATCH[1]}"
+    domain="${BASH_REMATCH[2]}"
+  fi
+
+  if [[ -n "$domain" && -f "/etc/letsencrypt/live/${domain}/fullchain.pem" ]]; then
+    ssl_active="true"
+    ssl_expiry="$(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/${domain}/fullchain.pem" 2>/dev/null | cut -d= -f2 || true)"
+  fi
+
+  if [[ -f "$TUNNEL_LOG" ]]; then
+    tunnel_url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n1 || true)"
+  fi
+
+  if [[ -f "$UPDATE_LOCK" ]]; then
+    local lock_pid
+    lock_pid="$(cat "$UPDATE_LOCK" 2>/dev/null || true)"
+    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
+      update_running="true"
+    fi
+  fi
+
+  local eggs_running="false"
+  if [[ -f "$EGGS_LOCK" ]]; then
+    local egg_pid
+    egg_pid="$(cat "$EGGS_LOCK" 2>/dev/null || true)"
+    if [[ -n "$egg_pid" ]] && kill -0 "$egg_pid" 2>/dev/null; then
+      eggs_running="true"
+    fi
+  fi
+
+  local files_running="false"
+  if [[ -f "$FILES_LOCK" ]]; then
+    local f_pid
+    f_pid="$(cat "$FILES_LOCK" 2>/dev/null || true)"
+    if [[ -n "$f_pid" ]] && kill -0 "$f_pid" 2>/dev/null; then
+      files_running="true"
+    fi
+  fi
+
+  panel_version="$(php -r '
+    $p = "/var/www/pterodactyl/config/app.php";
+    if (is_file($p)) {
+      $c = file_get_contents($p);
+      if (preg_match("/'\''version'\''\s*=>\s*'\''([^'\'']+)'\''/", $c, $m)) { echo $m[1]; }
+    }
+  ' 2>/dev/null || echo "unknown")"
+  [[ -n "$panel_version" ]] || panel_version="${INSTALLED_PANEL_VERSION:-unknown}"
+
+  wings_version="$(/usr/local/bin/wings --version 2>&1 | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+  [[ -n "$wings_version" ]] || wings_version="$([[ -x /usr/local/bin/wings ]] && echo installed || echo not-installed)"
+
+  local ram_total ram_used disk_total disk_used uptime_str
+  ram_total="$(free -m | awk '/^Mem:/{print $2}')"
+  ram_used="$(free -m | awk '/^Mem:/{print $3}')"
+  disk_total="$(df -BG --output=size / | tail -n1 | tr -dc '0-9')"
+  disk_used="$(df -BG --output=used / | tail -n1 | tr -dc '0-9')"
+  uptime_str="$(uptime -p 2>/dev/null || echo unknown)"
+
+  local app_name app_tz app_email app_key mail_driver mail_host mail_port mail_user mail_enc mail_from
+  app_name="$(get_env_var APP_NAME)"
+  [[ -n "$app_name" ]] || app_name="Pterodactyl"
+  app_tz="$(get_env_var APP_TIMEZONE)"
+  [[ -n "$app_tz" ]] || app_tz="UTC"
+  app_email="$(get_env_var APP_SERVICE_AUTHOR)"
+  [[ -n "$app_email" ]] || app_email="$DEFAULT_EMAIL"
+  app_key="$(get_env_var APP_KEY)"
+  mail_driver="$(get_env_var MAIL_MAILER)"
+  mail_host="$(get_env_var MAIL_HOST)"
+  mail_port="$(get_env_var MAIL_PORT)"
+  mail_user="$(get_env_var MAIL_USERNAME)"
+  mail_enc="$(get_env_var MAIL_ENCRYPTION)"
+  mail_from="$(get_env_var MAIL_FROM_ADDRESS)"
+
+  local ufw_status="not-installed" ufw_rules=""
+  if command -v ufw >/dev/null 2>&1; then
+    ufw_rules="$(ufw status 2>/dev/null || true)"
+    if echo "$ufw_rules" | grep -q "Status: active"; then
+      ufw_status="active"
+    else
+      ufw_status="inactive"
+    fi
+  fi
+
+  local db_default_pw="false"
+  [[ "${DB_HOST_PASSWORD}" == "admin" ]] && db_default_pw="true"
+
+  local playit_installed="false" playit_claimed="false" playit_claim_url="" playit_claim_pending="false" playit_status_text=""
+  if command -v playit >/dev/null 2>&1; then
+    playit_installed="true"
+  fi
+  if [[ -f "$PLAYIT_TOML" ]] && grep -q 'secret_key' "$PLAYIT_TOML" 2>/dev/null; then
+    playit_claimed="true"
+  fi
+  if [[ -f "$PLAYIT_CLAIM_FILE" ]]; then
+    playit_claim_url="$(cat "$PLAYIT_CLAIM_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -f "$PLAYIT_CLAIM_LOCK" ]]; then
+    local p_pid
+    p_pid="$(cat "$PLAYIT_CLAIM_LOCK" 2>/dev/null || true)"
+    if [[ -n "$p_pid" ]] && kill -0 "$p_pid" 2>/dev/null; then
+      playit_claim_pending="true"
+    fi
+  fi
+  if [[ "$playit_installed" == "true" ]]; then
+    playit_status_text="$(timeout 3 playit status 2>/dev/null | head -n 25 || true)"
+  fi
+
+  php -r '
+    $out = [
+      "panel_url" => $argv[1],
+      "panel_scheme" => $argv[2],
+      "panel_domain" => $argv[3],
+      "panel_version" => $argv[4],
+      "wings_version" => $argv[5],
+      "lan_ip" => $argv[6],
+      "public_ip" => $argv[7],
+      "sslip_domain" => $argv[8],
+      "forwarding_mode" => $argv[9],
+      "tunnel_url" => $argv[10],
+      "ssl_active" => ($argv[11] === "true"),
+      "ssl_expiry" => $argv[12],
+      "update_running" => ($argv[13] === "true"),
+      "services" => [
+        "nginx" => $argv[14],
+        "php_fpm" => $argv[15],
+        "mariadb" => $argv[16],
+        "redis" => $argv[17],
+        "pteroq" => $argv[18],
+        "wings" => $argv[19],
+        "docker" => $argv[20],
+        "tunnel" => $argv[21],
+        "playit" => $argv[41],
+      ],
+      "system" => [
+        "ram_used_mb" => (int)$argv[22],
+        "ram_total_mb" => (int)$argv[23],
+        "disk_used_gb" => (int)$argv[24],
+        "disk_total_gb" => (int)$argv[25],
+        "uptime" => $argv[26],
+      ],
+      "settings" => [
+        "app_name" => $argv[27],
+        "timezone" => $argv[28],
+        "default_email" => $argv[29],
+        "app_key" => $argv[30],
+        "db_host_user" => $argv[31],
+        "db_using_default_password" => ($argv[32] === "true"),
+      ],
+      "mail" => [
+        "mailer" => $argv[33],
+        "host" => $argv[34],
+        "port" => $argv[35],
+        "username" => $argv[36],
+        "encryption" => $argv[37],
+        "from_address" => $argv[38],
+      ],
+      "firewall" => [
+        "status" => $argv[39],
+        "rules" => $argv[40],
+      ],
+      "playit" => [
+        "installed" => ($argv[42] === "true"),
+        "claimed" => ($argv[43] === "true"),
+        "claim_url" => $argv[44],
+        "claim_pending" => ($argv[45] === "true"),
+        "status_text" => $argv[46],
+      ],
+      "eggs_importing" => ($argv[47] === "true"),
+      "files_job_running" => ($argv[48] === "true"),
+    ];
+    echo json_encode($out, JSON_UNESCAPED_SLASHES);
+  ' \
+    "$panel_url" "$scheme" "$domain" "$panel_version" "$wings_version" \
+    "$lan_ip" "$public_ip" "$sslip_domain" "${FORWARDING_MODE:-ip-http}" \
+    "$tunnel_url" "$ssl_active" "$ssl_expiry" "$update_running" \
+    "$(service_state nginx)" "$(service_state "php${PHP_VERSION}-fpm")" "$(service_state mariadb)" "$(service_state redis-server)" \
+    "$(service_state pteroq)" "$(service_state wings)" "$(service_state docker)" \
+    "$(service_state synptero-tunnel)" \
+    "$ram_used" "$ram_total" "$disk_used" "$disk_total" "$uptime_str" \
+    "$app_name" "$app_tz" "$app_email" "$app_key" "$DB_HOST_USER" "$db_default_pw" \
+    "$mail_driver" "$mail_host" "$mail_port" "$mail_user" "$mail_enc" "$mail_from" \
+    "$ufw_status" "$ufw_rules" \
+    "$(service_state playit)" "$playit_installed" "$playit_claimed" "$playit_claim_url" "$playit_claim_pending" "$playit_status_text" \
+    "$eggs_running" "$files_running"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: configure-network
+#   synptero-ctl configure-network <mode> <domain> <email> <token> <behind_proxy>
+# -----------------------------------------------------------------------------
+cmd_configure_network() {
+  local mode="${1:-}" domain="${2:-}" email="${3:-}" token="${4:-}" behind_proxy="${5:-0}"
+  [[ "$behind_proxy" == "1" ]] || behind_proxy="0"
+
+  local lan_ip public_ip
+  lan_ip="$(detect_lan_ip)"
+  public_ip="$(detect_public_ip)"
+
+  case "$mode" in
+    ip-http)
+      local target_ip="${domain:-$public_ip}"
+      [[ -n "$target_ip" ]] || target_ip="$lan_ip"
+      valid_domain_or_ip "$target_ip" || die "Invalid IP or hostname: $target_ip"
+      stop_tunnel
+      write_nginx_config http "_"
+      set_env_var APP_URL "http://${target_ip}"
+      set_env_var SESSION_SECURE_COOKIE "false"
+      set_env_var TRUSTED_PROXIES ""
+      sync_main_node_and_wings "$target_ip" "http" "0" "$target_ip"
+      save_state_var FORWARDING_MODE "ip-http"
+      save_state_var PANEL_DOMAIN "$target_ip"
+      refresh_panel_cache
+      echo "Panel is now reachable at http://${target_ip}"
+      ;;
+
+    domain-http)
+      valid_domain "$domain" || die "Please enter a valid domain name (e.g. panel.example.com)."
+      stop_tunnel
+      write_nginx_config http "$domain"
+      set_env_var APP_URL "http://${domain}"
+      set_env_var SESSION_SECURE_COOKIE "false"
+      if [[ "$behind_proxy" == "1" ]]; then
+        set_env_var TRUSTED_PROXIES "*"
+      else
+        set_env_var TRUSTED_PROXIES ""
+      fi
+      sync_main_node_and_wings "$domain" "http" "$behind_proxy" "$domain"
+      save_state_var FORWARDING_MODE "domain-http"
+      save_state_var PANEL_DOMAIN "$domain"
+      refresh_panel_cache
+      echo "Panel is now configured on http://${domain}"
+      ;;
+
+    domain-https|sslip-https)
+      if [[ "$mode" == "sslip-https" ]]; then
+        valid_ip "$public_ip" || die "Could not detect a valid public IPv4 address for sslip.io."
+        domain="${public_ip//./-}.sslip.io"
+      fi
+      valid_domain "$domain" || die "Please enter a valid domain name (e.g. panel.example.com)."
+      [[ -n "$email" ]] || email="$(get_env_var APP_SERVICE_AUTHOR)"
+      valid_email "$email" || email="$DEFAULT_EMAIL"
+
+      stop_tunnel
+      obtain_ssl_cert "$domain" "$email" || die "Let's Encrypt failed for ${domain}. Make sure DNS points to ${public_ip} and ports 80 & 443 are forwarded/open."
+      write_nginx_config ssl "$domain"
+      set_env_var APP_URL "https://${domain}"
+      set_env_var SESSION_SECURE_COOKIE "true"
+      if [[ "$behind_proxy" == "1" ]]; then
+        set_env_var TRUSTED_PROXIES "*"
+      else
+        set_env_var TRUSTED_PROXIES ""
+      fi
+      sync_main_node_and_wings "$domain" "https" "$behind_proxy" "$domain"
+      save_state_var FORWARDING_MODE "$mode"
+      save_state_var PANEL_DOMAIN "$domain"
+      save_state_var DEFAULT_EMAIL "$email"
+      refresh_panel_cache
+      echo "Panel is now secured with HTTPS at https://${domain}"
+      ;;
+
+    cloudflare-quick)
+      ensure_cloudflared
+      stop_tunnel
+      write_nginx_config http "_"
+      rm -f "$TUNNEL_LOG"
+      touch "$TUNNEL_LOG"
+      cat > /etc/systemd/system/synptero-tunnel.service <<EOF
+[Unit]
+Description=SynPtero Cloudflare Quick Tunnel
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:80 --logfile ${TUNNEL_LOG}
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      systemctl daemon-reload
+      systemctl enable --now synptero-tunnel
+
+      local try_url="" i
+      for ((i = 0; i < 20; i++)); do
+        sleep 1
+        try_url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n1 || true)"
+        [[ -n "$try_url" ]] && break
+      done
+      [[ -n "$try_url" ]] || die "Cloudflare Quick Tunnel started but did not return a public URL within 20s. Check ${TUNNEL_LOG}."
+
+      set_env_var APP_URL "$try_url"
+      set_env_var SESSION_SECURE_COOKIE "true"
+      set_env_var TRUSTED_PROXIES "*"
+      save_state_var FORWARDING_MODE "cloudflare-quick"
+      save_state_var PANEL_DOMAIN "${try_url#https://}"
+      refresh_panel_cache
+      echo "Cloudflare Quick Tunnel active: ${try_url}"
+      ;;
+
+    cloudflare-token)
+      valid_domain "$domain" || die "Please enter the custom domain configured in Cloudflare Zero Trust (e.g. panel.example.com)."
+      valid_token "$token" || die "Invalid Cloudflare Tunnel token."
+      ensure_cloudflared
+      stop_tunnel
+      write_nginx_config http "${domain} _"
+
+      mkdir -p "$STATE_DIR"
+      printf 'TUNNEL_TOKEN=%s\n' "$token" > "$TUNNEL_ENV"
+      chmod 600 "$TUNNEL_ENV"
+
+      cat > /etc/systemd/system/synptero-tunnel.service <<EOF
+[Unit]
+Description=SynPtero Cloudflare Named Tunnel
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=${TUNNEL_ENV}
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      systemctl daemon-reload
+      systemctl enable --now synptero-tunnel
+
+      set_env_var APP_URL "https://${domain}"
+      set_env_var SESSION_SECURE_COOKIE "true"
+      set_env_var TRUSTED_PROXIES "*"
+      sync_main_node_and_wings "$domain" "https" "1" "$domain"
+      save_state_var FORWARDING_MODE "cloudflare-token"
+      save_state_var PANEL_DOMAIN "$domain"
+      refresh_panel_cache
+      echo "Cloudflare Tunnel active for https://${domain}"
+      ;;
+
+    playit-http|playit-https)
+      valid_host_port "$domain" || die "Enter your playit.gg tunnel address (e.g. my-panel.gl.at.ply.gg:12345 or custom domain)."
+      ensure_playit
+      stop_tunnel
+      write_nginx_config http "_"
+      local p_scheme="http" p_secure="false"
+      if [[ "$mode" == "playit-https" ]]; then
+        p_scheme="https"
+        p_secure="true"
+      fi
+      set_env_var APP_URL "${p_scheme}://${domain}"
+      set_env_var SESSION_SECURE_COOKIE "$p_secure"
+      set_env_var TRUSTED_PROXIES "*"
+      systemctl enable --now playit 2>/dev/null || true
+      save_state_var FORWARDING_MODE "$mode"
+      save_state_var PANEL_DOMAIN "$domain"
+      refresh_panel_cache
+      echo "Panel configured for playit.gg at ${p_scheme}://${domain} (point your playit.gg tunnel to local 127.0.0.1:80)."
+      ;;
+
+    *)
+      die "Unsupported network mode: ${mode}"
+      ;;
+  esac
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: update-settings <app_name> <timezone> <default_email>
+# -----------------------------------------------------------------------------
+cmd_update_settings() {
+  local app_name="${1:-Pterodactyl}" tz="${2:-UTC}" email="${3:-$DEFAULT_EMAIL}"
+  valid_name "$app_name" || die "Invalid Panel name."
+  valid_timezone "$tz" || die "Invalid timezone."
+  valid_email "$email" || die "Invalid email address."
+
+  set_env_var APP_NAME "$app_name"
+  set_env_var APP_TIMEZONE "$tz"
+  set_env_var APP_SERVICE_AUTHOR "$email"
+  save_state_var DEFAULT_EMAIL "$email"
+  timedatectl set-timezone "$tz" 2>/dev/null || true
+  refresh_panel_cache
+  echo "Updated Panel settings (Name: ${app_name}, Timezone: ${tz}, Email: ${email})."
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: update-mail <mailer> <host> <port> <username> <password> <enc> <from> <from_name>
+# -----------------------------------------------------------------------------
+cmd_update_mail() {
+  local mailer="${1:-smtp}" host="${2:-}" port="${3:-587}" user="${4:-}" pass="${5:-}" enc="${6:-tls}" from="${7:-$DEFAULT_EMAIL}" from_name="${8:-SynPtero}"
+  case "$mailer" in smtp|sendmail|mailgun|postmark|log) ;; *) die "Unsupported mailer: $mailer" ;; esac
+  [[ -z "$host" ]] || valid_domain_or_ip "$host" || die "Invalid mail host."
+  valid_port "$port" || die "Invalid mail port."
+  case "$enc" in tls|ssl|null|"") ;; *) die "Invalid encryption: $enc" ;; esac
+  valid_email "$from" || die "Invalid From email."
+  valid_name "$from_name" || die "Invalid From name."
+
+  set_env_var MAIL_MAILER "$mailer"
+  set_env_var MAIL_HOST "$host"
+  set_env_var MAIL_PORT "$port"
+  set_env_var MAIL_USERNAME "$user"
+  if [[ -n "$pass" ]]; then
+    set_env_var MAIL_PASSWORD "$pass"
+  fi
+  set_env_var MAIL_ENCRYPTION "${enc:-null}"
+  set_env_var MAIL_FROM_ADDRESS "$from"
+  set_env_var MAIL_FROM_NAME "$from_name"
+  refresh_panel_cache
+  echo "Mail settings updated (${mailer} via ${host:-local}:${port})."
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: rotate-db-password <new_user> <new_password>
+#   Updates MariaDB credentials for game-server database hosts AND panel DB if same user,
+#   and updates all matching database_hosts rows in Pterodactyl automatically.
+# -----------------------------------------------------------------------------
+cmd_rotate_db_password() {
+  local new_user="${1:-$DB_HOST_USER}" new_pass="${2:-}"
+  valid_db_user "$new_user" || die "Invalid database username (letters, numbers, underscore only, max 32 chars)."
+  [[ -n "$new_pass" && ${#new_pass} -ge 4 && ${#new_pass} -le 128 ]] || die "Database password must be 4-128 characters."
+
+  local old_user="${DB_HOST_USER}"
+  local panel_db_user
+  panel_db_user="$(get_env_var DB_USERNAME)"
+
+  # Create/update MariaDB user safely via PHP PDO (zero SQL escaping issues)
+  php -r '
+    $user = $argv[1]; $pass = $argv[2];
+    $pdo = new PDO("mysql:unix_socket=/run/mysqld/mysqld.sock", "root", "");
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    foreach (["%", "127.0.0.1", "localhost"] as $host) {
+      $stmt = $pdo->prepare("CREATE USER IF NOT EXISTS ?@? IDENTIFIED BY ?");
+      $stmt->execute([$user, $host, $pass]);
+      $stmt = $pdo->prepare("ALTER USER ?@? IDENTIFIED BY ?");
+      $stmt->execute([$user, $host, $pass]);
+      $u = str_replace("'\''", "'\'''\''", $user);
+      $pdo->exec("GRANT ALL PRIVILEGES ON *.* TO '\''{$u}'\''@'\''{$host}'\'' WITH GRANT OPTION");
+    }
+    $pdo->exec("FLUSH PRIVILEGES");
+  ' "$new_user" "$new_pass"
+
+  # If the panel itself uses the same DB username, keep .env in sync too
+  if [[ "$panel_db_user" == "$old_user" || "$panel_db_user" == "$new_user" ]]; then
+    set_env_var DB_USERNAME "$new_user"
+    set_env_var DB_PASSWORD "$new_pass"
+  fi
+
+  save_state_var DB_HOST_USER "$new_user"
+  save_state_var DB_HOST_PASSWORD "$new_pass"
+
+  # Re-encrypt & update all database hosts in Pterodactyl
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $oldUser = $argv[1]; $newUser = $argv[2]; $newPass = $argv[3];
+    $hosts = Pterodactyl\Models\DatabaseHost::query()
+      ->whereIn("username", [$oldUser, $newUser])
+      ->get();
+    foreach ($hosts as $h) {
+      $h->username = $newUser;
+      $h->password = Illuminate\Support\Facades\Crypt::encrypt($newPass);
+      $h->save();
+    }
+    echo "Updated MariaDB credentials for user \"{$newUser}\" and synced " . $hosts->count() . " database host(s).";
+  ' "$old_user" "$new_user" "$new_pass"
+
+  refresh_panel_cache
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: set-git-token <token>
+# -----------------------------------------------------------------------------
+cmd_set_git_token() {
+  local token="${1:-}"
+  [[ -n "$token" && ${#token} -ge 20 && ${#token} -le 256 && "$token" =~ ^[A-Za-z0-9_=-]+$ ]] \
+    || die "Invalid GitHub token format."
+  [[ -d "${REPO_DIR}/.git" ]] || die "SynPtero git repository not found at ${REPO_DIR}."
+
+  local current_url clean_path
+  current_url="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || echo 'https://github.com/JustNihc/SynPtero-Public.git')"
+  # Strip any existing https://[user:pass@]github.com/ prefix
+  clean_path="${current_url#*github.com/}"
+  clean_path="${clean_path#*github.com:}"
+  [[ -n "$clean_path" && "$clean_path" != "$current_url" ]] || clean_path="JustNihc/SynPtero-Public.git"
+  local owner="${clean_path%%/*}"
+  [[ -n "$owner" ]] || owner="JustNihc"
+
+  git -C "$REPO_DIR" remote set-url origin "https://${owner}:${token}@github.com/${clean_path}"
+  chmod 600 "${REPO_DIR}/.git/config"
+
+  if git -C "$REPO_DIR" ls-remote --exit-code origin HEAD >/dev/null 2>&1; then
+    echo "GitHub token updated and verified against github.com/${clean_path}."
+  else
+    die "Token was saved, but GitHub rejected it. Check that the token has Contents (Read-only) access to ${clean_path}."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: sync-wings <node_id>
+# -----------------------------------------------------------------------------
+cmd_sync_wings() {
+  local node_id="${1:-}"
+  valid_uint "$node_id" || die "Invalid node_id"
+  cd "$PANEL_DIR"
+  mkdir -p /etc/pterodactyl
+  php artisan p:node:configuration "$node_id" > /etc/pterodactyl/config.yml
+  apply_wings_perf_tuning
+  chmod 600 /etc/pterodactyl/config.yml
+  fix_panel_log_perms
+  systemctl restart wings
+  echo "Regenerated /etc/pterodactyl/config.yml from node #${node_id} and restarted Wings."
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: update-node-resources <node_id> <mem> <mem_over> <disk> <disk_over> <upload> [fqdn] [scheme] [behind_proxy] [daemon_port] [sftp_port]
+# -----------------------------------------------------------------------------
+cmd_update_node_resources() {
+  local node_id="${1:-}" mem="${2:-}" mem_over="${3:-}" disk="${4:-}" disk_over="${5:-}" upload="${6:-256}"
+  local fqdn="${7:-}" scheme="${8:-}" behind_proxy="${9:-}" daemon_port="${10:-}" sftp_port="${11:-}"
+  valid_uint "$node_id" || die "Invalid node_id"
+  valid_uint "$mem" && valid_int "$mem_over" && valid_uint "$disk" && valid_int "$disk_over" && valid_uint "$upload" \
+    || die "Invalid resource numbers."
+  if [[ -n "$fqdn" ]]; then valid_domain_or_ip "$fqdn" || die "Invalid node FQDN."; fi
+  if [[ -n "$scheme" ]]; then case "$scheme" in http|https) ;; *) die "Invalid scheme." ;; esac; fi
+  if [[ -n "$daemon_port" ]]; then valid_port "$daemon_port" || die "Invalid Wings port."; fi
+  if [[ -n "$sftp_port" ]]; then valid_port "$sftp_port" || die "Invalid SFTP port."; fi
+
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $node = Pterodactyl\Models\Node::findOrFail((int)$argv[1]);
+    $node->memory = (int)$argv[2];
+    $node->memory_overallocate = (int)$argv[3];
+    $node->disk = (int)$argv[4];
+    $node->disk_overallocate = (int)$argv[5];
+    $node->upload_size = (int)$argv[6];
+    if ($argv[7] !== "") { $node->fqdn = $argv[7]; }
+    if ($argv[8] !== "") { $node->scheme = $argv[8]; }
+    if ($argv[9] !== "") { $node->behind_proxy = ($argv[9] === "1"); }
+    if ($argv[10] !== "") { $node->daemonListen = (int)$argv[10]; }
+    if ($argv[11] !== "") { $node->daemonSFTP = (int)$argv[11]; }
+    $node->save();
+  ' "$node_id" "$mem" "$mem_over" "$disk" "$disk_over" "$upload" "$fqdn" "$scheme" "$behind_proxy" "$daemon_port" "$sftp_port"
+
+  mkdir -p /etc/pterodactyl
+  php artisan p:node:configuration "$node_id" > /etc/pterodactyl/config.yml
+  apply_wings_perf_tuning
+  chmod 600 /etc/pterodactyl/config.yml
+  fix_panel_log_perms
+  systemctl try-restart wings 2>/dev/null || true
+  echo "Updated node #${node_id} settings and synced Wings config."
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: allocate-preset <node_id> [ip] [alias] [clean_unused:0|1]
+#   Installs ~160 common ports (Minecraft, Bedrock, FiveM, Rust, Source, Palworld,
+#   Valheim, Terraria, Web/Bots, Voice) so Create Server loads instantaneously.
+# -----------------------------------------------------------------------------
+cmd_allocate_preset() {
+  local node_id="${1:-}" alloc_ip="${2:-0.0.0.0}" alloc_alias="${3:-}" clean="${4:-0}"
+  valid_uint "$node_id" || die "Invalid node_id"
+  valid_ip "$alloc_ip" || die "Invalid allocation IP: $alloc_ip"
+  if [[ -n "$alloc_alias" ]]; then
+    valid_domain_or_ip "$alloc_alias" || die "Invalid IP alias: $alloc_alias"
+  fi
+
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $nodeId = (int)$argv[1];
+    $ip = $argv[2];
+    $alias = $argv[3] !== "" ? $argv[3] : null;
+    $clean = ($argv[4] === "1");
+    $node = Pterodactyl\Models\Node::find($nodeId);
+    if (!$node) { fwrite(STDERR, "Node not found\n"); exit(1); }
+
+    $removed = 0;
+    if ($clean) {
+      $removed = Illuminate\Support\Facades\DB::table("allocations")
+        ->where("node_id", $nodeId)
+        ->whereNull("server_id")
+        ->delete();
+    }
+
+    $ranges = [
+      [25565, 25600], // Minecraft Java & Proxies
+      [19132, 19140], // Minecraft Bedrock / Geyser
+      [3000, 3020],   // Web Apps / Node / Bots
+      [8000, 8010],   // Web / APIs
+      [8100, 8110],   // Web / Extras
+      [27015, 27030], // Source Engine / CS2 / GMod / ARK
+      [28015, 28020], // Rust
+      [30120, 30125], // FiveM
+      [7777, 7785],   // Terraria / ARK / Satisfactory
+      [8211, 8215],   // Palworld
+      [2456, 2465],   // Valheim
+      [9987, 9995],   // TeamSpeak / Voice
+      [26900, 26905], // 7 Days to Die
+      [34197, 34200], // Factorio
+    ];
+
+    $now = date("Y-m-d H:i:s");
+    $batch = [];
+    foreach ($ranges as [$s, $e]) {
+      for ($p = $s; $p <= $e; $p++) {
+        $batch[] = [
+          "node_id" => $nodeId,
+          "ip" => $ip,
+          "ip_alias" => $alias,
+          "port" => $p,
+          "server_id" => null,
+          "created_at" => $now,
+          "updated_at" => $now,
+        ];
+      }
+    }
+    Illuminate\Support\Facades\DB::table("allocations")->insertOrIgnore($batch);
+    $count = Illuminate\Support\Facades\DB::table("allocations")->where("node_id", $nodeId)->count();
+    echo "Fast port preset ready on node #{$nodeId}: {$count} ports active" . ($removed > 0 ? " (cleaned {$removed} unused excess ports)." : ".");
+  ' "$node_id" "$alloc_ip" "$alloc_alias" "$clean"
+  fix_panel_log_perms
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: allocate-ports <node_id> [ip] [alias] [start] [end]
+# -----------------------------------------------------------------------------
+cmd_allocate_ports() {
+  local node_id="${1:-}" alloc_ip="${2:-0.0.0.0}" alloc_alias="${3:-}" start="${4:-25565}" end="${5:-25575}"
+  valid_uint "$node_id" || die "Invalid node_id"
+  valid_ip "$alloc_ip" || die "Invalid allocation IP: $alloc_ip"
+  valid_port "$start" && valid_port "$end" && (( start >= 1025 && start <= end )) || die "Invalid port range: ${start}-${end}"
+  if (( end - start > 1000 )); then
+    die "Port range too large (${start}-${end}). Add up to 1,000 ports at a time so Pterodactyl dropdowns stay fast."
+  fi
+  if [[ -n "$alloc_alias" ]]; then
+    valid_domain_or_ip "$alloc_alias" || die "Invalid IP alias: $alloc_alias"
+  fi
+
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $nodeId = (int)$argv[1];
+    $ip = $argv[2];
+    $alias = $argv[3] !== "" ? $argv[3] : null;
+    $start = (int)$argv[4];
+    $end = (int)$argv[5];
+    $reserved = [2022 => true, 3306 => true, 6379 => true, 8080 => true];
+    $node = Pterodactyl\Models\Node::find($nodeId);
+    if (!$node) { fwrite(STDERR, "Node not found\n"); exit(1); }
+    $now = date("Y-m-d H:i:s");
+    $batch = [];
+    for ($p = $start; $p <= $end; $p++) {
+      if (isset($reserved[$p])) { continue; }
+      $batch[] = [
+        "node_id" => $nodeId,
+        "ip" => $ip,
+        "ip_alias" => $alias,
+        "port" => $p,
+        "server_id" => null,
+        "created_at" => $now,
+        "updated_at" => $now,
+      ];
+      if (count($batch) >= 2000) {
+        Illuminate\Support\Facades\DB::table("allocations")->insertOrIgnore($batch);
+        $batch = [];
+      }
+    }
+    if ($batch !== []) {
+      Illuminate\Support\Facades\DB::table("allocations")->insertOrIgnore($batch);
+    }
+    $count = Illuminate\Support\Facades\DB::table("allocations")->where("node_id", $nodeId)->count();
+    echo "Allocated ports ready on node #{$nodeId}: {$count} total ports ({$ip}:{$start}-{$end}, excluding reserved 2022/3306/6379/8080).";
+  ' "$node_id" "$alloc_ip" "$alloc_alias" "$start" "$end"
+  fix_panel_log_perms
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: update-alias <node_id> <alias>
+# -----------------------------------------------------------------------------
+cmd_update_alias() {
+  local node_id="${1:-}" alias="${2:-}"
+  valid_uint "$node_id" || die "Invalid node_id"
+  if [[ -n "$alias" ]]; then
+    valid_domain_or_ip "$alias" || die "Invalid alias: $alias"
+  fi
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $nodeId = (int)$argv[1];
+    $alias = $argv[2] !== "" ? $argv[2] : null;
+    $updated = Illuminate\Support\Facades\DB::table("allocations")->where("node_id", $nodeId)->update(["ip_alias" => $alias]);
+    echo "Updated alias on {$updated} allocations for node #{$nodeId}.";
+  ' "$node_id" "$alias"
+  fix_panel_log_perms
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: setup-db-host <name> <host> <port> [node_id]
+# -----------------------------------------------------------------------------
+cmd_setup_db_host() {
+  local name="${1:-Local MariaDB}" host="${2:-172.18.0.1}" port="${3:-3306}" node_id="${4:-}"
+  valid_name "$name" || die "Invalid database host name."
+  valid_domain_or_ip "$host" || die "Invalid database host address."
+  valid_port "$port" || die "Invalid port."
+  if [[ -n "$node_id" ]]; then
+    valid_uint "$node_id" || die "Invalid node_id."
+  fi
+
+  mkdir -p /etc/mysql/mariadb.conf.d
+  cat > /etc/mysql/mariadb.conf.d/99-pterodactyl.cnf <<'EOF'
+[mysqld]
+bind-address=0.0.0.0
+EOF
+  systemctl restart mariadb
+
+  local db_host_user="${DB_HOST_USER:-pterodactyl}"
+  local db_host_pass="${DB_HOST_PASSWORD:-admin}"
+
+  php -r '
+    $user = $argv[1]; $pass = $argv[2];
+    $pdo = new PDO("mysql:unix_socket=/run/mysqld/mysqld.sock", "root", "");
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    foreach (["%", "127.0.0.1", "localhost"] as $h) {
+      $stmt = $pdo->prepare("CREATE USER IF NOT EXISTS ?@? IDENTIFIED BY ?");
+      $stmt->execute([$user, $h, $pass]);
+      $stmt = $pdo->prepare("ALTER USER ?@? IDENTIFIED BY ?");
+      $stmt->execute([$user, $h, $pass]);
+      $u = str_replace("'\''", "'\'''\''", $user);
+      $pdo->exec("GRANT ALL PRIVILEGES ON *.* TO '\''{$u}'\''@'\''{$h}'\'' WITH GRANT OPTION");
+    }
+    $pdo->exec("FLUSH PRIVILEGES");
+  ' "$db_host_user" "$db_host_pass"
+
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    $name = $argv[1]; $host = $argv[2]; $port = (int)$argv[3];
+    $user = $argv[4]; $pass = $argv[5];
+    $nodeId = $argv[6] !== "" ? (int)$argv[6] : null;
+    $existing = Pterodactyl\Models\DatabaseHost::query()->where("host", $host)->where("port", $port)->first();
+    if ($existing) {
+      $existing->name = $name;
+      $existing->username = $user;
+      $existing->password = Illuminate\Support\Facades\Crypt::encrypt($pass);
+      $existing->node_id = $nodeId;
+      $existing->save();
+      echo "Updated existing database host #{$existing->id} ({$name} @ {$host}:{$port}).";
+      exit(0);
+    }
+    $creator = $app->make(Pterodactyl\Contracts\Databases\CreatesDatabaseHosts::class);
+    $created = $creator->create([
+      "name" => $name,
+      "host" => $host,
+      "port" => $port,
+      "username" => $user,
+      "password" => $pass,
+      "node_id" => $nodeId,
+    ]);
+    echo "Created database host #{$created->id} ({$name} @ {$host}:{$port}).";
+  ' "$name" "$host" "$port" "$db_host_user" "$db_host_pass" "$node_id"
+  fix_panel_log_perms
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: firewall <enable|disable|open-all|allow|delete> [port_spec] [proto]
+# -----------------------------------------------------------------------------
+cmd_firewall() {
+  local action="${1:-}" spec="${2:-}" proto="${3:-tcp}"
+  command -v ufw >/dev/null 2>&1 || die "UFW is not installed."
+
+  case "$action" in
+    enable)
+      ufw allow OpenSSH >/dev/null
+      ufw allow 80/tcp >/dev/null
+      ufw allow 443/tcp >/dev/null
+      ufw allow 8080/tcp >/dev/null
+      ufw allow 2022/tcp >/dev/null
+      ufw allow 1025:65535/tcp >/dev/null
+      ufw allow 1025:65535/udp >/dev/null
+      ufw allow from 172.18.0.0/16 to any port 3306 proto tcp >/dev/null
+      ufw --force enable >/dev/null
+      echo "UFW firewall enabled with safe Pterodactyl + SSH + all game ports rules."
+      ;;
+    disable)
+      ufw disable >/dev/null
+      echo "UFW firewall disabled."
+      ;;
+    open-all)
+      ufw allow OpenSSH >/dev/null
+      ufw allow 80/tcp >/dev/null
+      ufw allow 443/tcp >/dev/null
+      ufw allow 8080/tcp >/dev/null
+      ufw allow 2022/tcp >/dev/null
+      ufw allow 1025:65535/tcp >/dev/null
+      ufw allow 1025:65535/udp >/dev/null
+      ufw allow from 172.18.0.0/16 to any port 3306 proto tcp >/dev/null
+      echo "Opened Panel (80/443), Wings (8080/2022), Container MariaDB (3306), and all game ports (1025:65535)."
+      ;;
+    allow|delete)
+      valid_port_spec "$spec" || die "Invalid port or range (use e.g. 25565 or 25565:25600)."
+      case "$proto" in tcp|udp|both) ;; *) die "Invalid protocol: $proto" ;; esac
+      if [[ "$action" == "allow" ]]; then
+        if [[ "$proto" == "both" ]]; then
+          ufw allow "${spec}/tcp" >/dev/null
+          ufw allow "${spec}/udp" >/dev/null
+        else
+          ufw allow "${spec}/${proto}" >/dev/null
+        fi
+        echo "Allowed port(s) ${spec}/${proto} in UFW."
+      else
+        if [[ "$proto" == "both" ]]; then
+          ufw --force delete allow "${spec}/tcp" >/dev/null || true
+          ufw --force delete allow "${spec}/udp" >/dev/null || true
+        else
+          ufw --force delete allow "${spec}/${proto}" >/dev/null || true
+        fi
+        echo "Removed rule for ${spec}/${proto} from UFW."
+      fi
+      ;;
+    *)
+      die "Unsupported firewall action: $action"
+      ;;
+  esac
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: playit <install|start-claim|set-secret|reset> [arg]
+# -----------------------------------------------------------------------------
+playit_wait_claim() {
+  local code="$1"
+  echo "$$" > "$PLAYIT_CLAIM_LOCK"
+  trap 'rm -f "$PLAYIT_CLAIM_LOCK"' EXIT
+  local secret=""
+  secret="$(playit claim exchange "$code" --wait 300 2>/dev/null | tr -d '\r\n ' || true)"
+  if valid_playit_secret "$secret"; then
+    write_playit_secret "$secret"
+  fi
+}
+
+cmd_playit() {
+  local action="${1:-}" arg="${2:-}"
+  case "$action" in
+    install)
+      ensure_playit
+      systemctl enable --now playit 2>/dev/null || true
+      echo "playit.gg agent installed and service enabled."
+      ;;
+    start-claim)
+      ensure_playit
+      mkdir -p "$STATE_DIR"
+      local code url
+      code="$(playit claim generate | tr -d '\r\n ')"
+      [[ -n "$code" ]] || die "Failed to generate playit.gg claim code."
+      url="$(playit claim url "$code" --name "SynPtero" | grep -oE 'https://[^[:space:]]+' | head -n1)"
+      [[ -n "$url" ]] || die "Failed to generate playit.gg claim URL."
+      printf '%s\n' "$url" > "$PLAYIT_CLAIM_FILE"
+      chmod 644 "$PLAYIT_CLAIM_FILE"
+      if [[ -f "$PLAYIT_CLAIM_LOCK" ]]; then
+        local old_pid
+        old_pid="$(cat "$PLAYIT_CLAIM_LOCK" 2>/dev/null || true)"
+        [[ -n "$old_pid" ]] && kill "$old_pid" 2>/dev/null || true
+      fi
+      nohup /usr/local/sbin/synptero-ctl _playit-wait-claim "$code" >/var/log/synptero-playit-claim.log 2>&1 </dev/null &
+      php -r 'echo json_encode(["claim_url" => $argv[1], "message" => "Claim link generated! Open it in your browser, approve the agent on playit.gg, and SynPtero will link it automatically."], JSON_UNESCAPED_SLASHES);' "$url"
+      ;;
+    set-secret)
+      valid_playit_secret "$arg" || die "Invalid playit.gg secret key format."
+      ensure_playit
+      write_playit_secret "$arg"
+      echo "playit.gg secret key saved to ${PLAYIT_TOML} and agent restarted."
+      ;;
+    reset)
+      systemctl stop playit 2>/dev/null || true
+      rm -f "$PLAYIT_TOML" "$PLAYIT_CLAIM_FILE" "$PLAYIT_CLAIM_LOCK"
+      systemctl start playit 2>/dev/null || true
+      echo "playit.gg agent reset. Generate a new claim link or paste a secret key to re-link."
+      ;;
+    *)
+      die "Unsupported playit action: ${action}"
+      ;;
+  esac
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: service-action <service> <restart|start|stop>
+# -----------------------------------------------------------------------------
+cmd_service_action() {
+  local svc="${1:-}" act="${2:-restart}"
+  local unit=""
+  case "$svc" in
+    nginx)    unit="nginx" ;;
+    php_fpm)  unit="php${PHP_VERSION}-fpm" ;;
+    mariadb)  unit="mariadb" ;;
+    redis)    unit="redis-server" ;;
+    pteroq)   unit="pteroq" ;;
+    wings)    unit="wings" ;;
+    docker)   unit="docker" ;;
+    tunnel)   unit="synptero-tunnel" ;;
+    playit)   unit="playit" ;;
+    *) die "Unsupported service: $svc" ;;
+  esac
+  case "$act" in
+    restart|start|stop) ;;
+    *) die "Unsupported service action: $act" ;;
+  esac
+  systemctl "$act" "$unit"
+  echo "Service ${unit}: ${act} succeeded."
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: service-log <wings|pteroq|nginx|tunnel|install>
+# -----------------------------------------------------------------------------
+cmd_service_log() {
+  local src="${1:-wings}" text=""
+  case "$src" in
+    wings)   text="$(journalctl -u wings -n 150 --no-pager 2>/dev/null || echo 'No wings logs available.')" ;;
+    pteroq)  text="$(journalctl -u pteroq -n 150 --no-pager 2>/dev/null || echo 'No queue worker logs available.')" ;;
+    nginx)   text="$(tail -n 150 /var/log/nginx/pterodactyl.app-error.log 2>/dev/null || echo 'No NGINX errors logged.')" ;;
+    tunnel)  text="$(tail -n 150 "$TUNNEL_LOG" 2>/dev/null || echo 'No tunnel logs yet.')" ;;
+    playit)  text="$(tail -n 150 /var/log/playit/playit.log 2>/dev/null || journalctl -u playit -n 150 --no-pager 2>/dev/null || echo 'No playit.gg logs yet.')" ;;
+    install) text="$(tail -n 200 "$INSTALL_LOG" 2>/dev/null || echo 'No install log found.')" ;;
+    *) die "Unsupported log source: $src" ;;
+  esac
+  php -r 'echo json_encode(["source" => $argv[1], "log" => $argv[2]], JSON_UNESCAPED_SLASHES);' "$src" "$text"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: update <all|panel|wings|system|extensions> [--foreground]
+# -----------------------------------------------------------------------------
+run_update_job() {
+  local target="$1"
+  echo "$$" > "$UPDATE_LOCK"
+  trap 'rm -f "$UPDATE_LOCK"' EXIT
+
+  export DEBIAN_FRONTEND=noninteractive
+  echo "=========================================="
+  echo "[SynPtero] Update started: $(date)"
+  echo "[SynPtero] Target: ${target}"
+  echo "=========================================="
+
+  if [[ "$target" == "all" || "$target" == "system" ]]; then
+    echo "--> Updating system packages..."
+    apt-get update -q
+    apt-get upgrade -y -q
+    apt-get autoremove --purge -y -q
+    apt-get autoclean -y -q
+    echo "[+] System packages updated."
+  fi
+
+  if [[ "$target" == "all" || "$target" == "panel" ]]; then
+    echo "--> Checking latest Pterodactyl v2 release..."
+    local latest_v2
+    latest_v2="$(curl -fsSL 'https://api.github.com/repos/pterodactyl/panel/releases?per_page=30' 2>/dev/null \
+      | grep -oE '"tag_name": *"v2[^"]*"' | head -n1 | sed -E 's/.*"(v2[^"]*)"/\1/' || true)"
+    [[ -n "$latest_v2" ]] || latest_v2="$FALLBACK_PANEL_VERSION"
+    echo "--> Updating Panel to ${latest_v2}..."
+    cd "$PANEL_DIR"
+    php artisan down || true
+    curl -fL --retry 3 "https://github.com/pterodactyl/panel/releases/download/${latest_v2}/panel.tar.gz" | tar -xz
+    chmod -R 755 storage/* bootstrap/cache/
+    COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --optimize-autoloader --no-interaction
+    php artisan view:clear
+    php artisan config:clear
+    php artisan migrate --seed --force
+    chown -R www-data:www-data "${PANEL_DIR}"
+    chmod 640 "${PANEL_DIR}/.env"
+    php artisan queue:restart
+    php artisan up
+    save_state_var INSTALLED_PANEL_VERSION "$latest_v2"
+    echo "[+] Panel updated to ${latest_v2}."
+  fi
+
+  if [[ "$target" == "all" || "$target" == "wings" ]]; then
+    echo "--> Updating Wings..."
+    local arch="amd64"
+    case "$(uname -m)" in
+      x86_64) arch="amd64" ;;
+      aarch64|arm64) arch="arm64" ;;
+    esac
+    systemctl stop wings 2>/dev/null || true
+    curl -fL --retry 3 -o /usr/local/bin/wings \
+      "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_${arch}"
+    chmod u+x /usr/local/bin/wings
+    systemctl start wings 2>/dev/null || true
+    echo "[+] Wings updated: $(/usr/local/bin/wings --version 2>/dev/null | head -n1 || echo ok)"
+  fi
+
+  if [[ "$target" == "all" || "$target" == "extensions" ]]; then
+    if [[ -d "${REPO_DIR}/.git" ]]; then
+      echo "--> Pulling latest SynPtero repo..."
+      cur_branch="$(git -C "$REPO_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'main')"
+      [[ -n "$cur_branch" && "$cur_branch" != "HEAD" ]] || cur_branch="main"
+      if ! GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" pull --ff-only 2>/dev/null; then
+        fetched=0
+        if GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch origin "$cur_branch" 2>/dev/null; then
+          fetched=1
+        else
+          cur_url="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
+          if [[ "$cur_url" == *@github.com/* ]]; then
+            clean_url="https://github.com/${cur_url#*@github.com/}"
+            if GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch "$clean_url" "$cur_branch" 2>/dev/null; then
+              git -C "$REPO_DIR" remote set-url origin "$clean_url"
+              GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" fetch origin "$cur_branch" 2>/dev/null && fetched=1 || true
+            fi
+          fi
+        fi
+        if [[ "$fetched" -eq 1 ]]; then
+          git -C "$REPO_DIR" reset --hard "origin/${cur_branch}"
+        else
+          echo "[!] git sync skipped (check repo auth/network)."
+        fi
+      fi
+    fi
+    if [[ -f "${REPO_DIR}/scripts/synptero-ctl" ]]; then
+      install -o root -g root -m 755 "${REPO_DIR}/scripts/synptero-ctl" /usr/local/sbin/synptero-ctl
+    fi
+    if [[ -f "${REPO_DIR}/scripts/import-all-eggs.php" ]]; then
+      install -o root -g root -m 755 "${REPO_DIR}/scripts/import-all-eggs.php" "$EGG_IMPORTER"
+    fi
+    if [[ -d "${REPO_DIR}/templates" ]]; then
+      mkdir -p "$TEMPLATE_DIR"
+      cp -f "${REPO_DIR}/templates/"*.conf "$TEMPLATE_DIR/" 2>/dev/null || true
+    fi
+    cd "$PANEL_DIR"
+    if [[ -d "${REPO_DIR}/extensions/synptero" ]]; then
+      echo "--> Re-syncing SynPtero Control extension..."
+      php artisan p:extension:install "${REPO_DIR}/extensions/synptero" --enable --replace --no-interaction || true
+    fi
+    chown -R www-data:www-data "${PANEL_DIR}/extensions" "${PANEL_DIR}/public/assets/extensions" 2>/dev/null || true
+    refresh_panel_cache
+    echo "[+] Extensions synced."
+  fi
+
+  if command -v cloudflared >/dev/null 2>&1 && [[ "$target" == "all" ]]; then
+    echo "--> Updating cloudflared..."
+    cloudflared update 2>/dev/null || true
+  fi
+
+  echo "=========================================="
+  echo "[SynPtero] Update finished: $(date)"
+  echo "=========================================="
+}
+
+cmd_update() {
+  local target="${1:-all}" mode="${2:-}"
+  case "$target" in
+    all|panel|wings|system|extensions) ;;
+    *) die "Invalid update target: $target (use all|panel|wings|system|extensions)" ;;
+  esac
+
+  if [[ -f "$UPDATE_LOCK" ]]; then
+    local lock_pid
+    lock_pid="$(cat "$UPDATE_LOCK" 2>/dev/null || true)"
+    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
+      die "An update is already running (PID ${lock_pid})."
+    fi
+  fi
+
+  if [[ "$mode" == "--foreground" ]]; then
+    touch "$UPDATE_LOG" && chmod 600 "$UPDATE_LOG"
+    run_update_job "$target" 2>&1 | tee "$UPDATE_LOG"
+  else
+    : > "$UPDATE_LOG" && chmod 600 "$UPDATE_LOG"
+    nohup /usr/local/sbin/synptero-ctl _run-update "$target" >> "$UPDATE_LOG" 2>&1 </dev/null &
+    echo "Update started in background (target: ${target})."
+  fi
+}
+
+cmd_update_log() {
+  local running="false"
+  if [[ -f "$UPDATE_LOCK" ]]; then
+    local lock_pid
+    lock_pid="$(cat "$UPDATE_LOCK" 2>/dev/null || true)"
+    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
+      running="true"
+    fi
+  fi
+  local log_text=""
+  if [[ -f "$UPDATE_LOG" ]]; then
+    log_text="$(tail -n 200 "$UPDATE_LOG" 2>/dev/null || true)"
+  fi
+  php -r 'echo json_encode(["running" => ($argv[1] === "true"), "log" => $argv[2]], JSON_UNESCAPED_SLASHES);' "$running" "$log_text"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: import-eggs [--foreground] / eggs-log
+# -----------------------------------------------------------------------------
+run_import_eggs_job() {
+  echo "$$" > "$EGGS_LOCK"
+  trap 'rm -f "$EGGS_LOCK"' EXIT
+  local script="$EGG_IMPORTER"
+  [[ -f "$script" ]] || script="${REPO_DIR}/scripts/import-all-eggs.php"
+  [[ -f "$script" ]] || die "Egg importer script not found."
+  php "$script"
+  refresh_panel_cache
+}
+
+cmd_import_eggs() {
+  local mode="${1:-}"
+  if [[ -f "$EGGS_LOCK" ]]; then
+    local egg_pid
+    egg_pid="$(cat "$EGGS_LOCK" 2>/dev/null || true)"
+    if [[ -n "$egg_pid" ]] && kill -0 "$egg_pid" 2>/dev/null; then
+      die "Egg catalog import is already running (PID ${egg_pid})."
+    fi
+  fi
+  if [[ "$mode" == "--foreground" ]]; then
+    touch "$EGGS_LOG" && chmod 600 "$EGGS_LOG"
+    run_import_eggs_job 2>&1 | tee "$EGGS_LOG"
+  else
+    : > "$EGGS_LOG" && chmod 600 "$EGGS_LOG"
+    nohup /usr/local/sbin/synptero-ctl _run-import-eggs >> "$EGGS_LOG" 2>&1 </dev/null &
+    echo "Started importing & grouping all official Pterodactyl eggs in the background."
+  fi
+}
+
+cmd_eggs_log() {
+  local running="false"
+  if [[ -f "$EGGS_LOCK" ]]; then
+    local egg_pid
+    egg_pid="$(cat "$EGGS_LOCK" 2>/dev/null || true)"
+    if [[ -n "$egg_pid" ]] && kill -0 "$egg_pid" 2>/dev/null; then
+      running="true"
+    fi
+  fi
+  local log_text=""
+  if [[ -f "$EGGS_LOG" ]]; then
+    log_text="$(tail -n 200 "$EGGS_LOG" 2>/dev/null || true)"
+  fi
+  php -r 'echo json_encode(["running" => ($argv[1] === "true"), "log" => $argv[2]], JSON_UNESCAPED_SLASHES);' "$running" "$log_text"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: optimize-performance [best_speed|none] [--foreground]
+#   Tunes NGINX, PHP-FPM, Panel .env timeouts, Wings config.yml, and installs
+#   multi-core archive tools (pigz, zstd, unzip, p7zip-full).
+# -----------------------------------------------------------------------------
+run_optimize_performance_job() {
+  local comp="${1:-best_speed}"
+  echo "$$" > "$FILES_LOCK"
+  trap 'rm -f "$FILES_LOCK"' EXIT
+
+  save_state_var BACKUP_COMPRESSION "$comp"
+  BACKUP_COMPRESSION="$comp"
+
+  echo "=========================================="
+  echo "[SynPtero Optimizer] Started: $(date)"
+  echo "  Backup compression: ${comp}"
+  echo "=========================================="
+
+  export DEBIAN_FRONTEND=noninteractive
+  if ! command -v pigz >/dev/null 2>&1 || ! command -v zstd >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1 || ! command -v zip >/dev/null 2>&1; then
+    echo "--> Installing multi-core archive tools (pigz, zstd, unzip, zip, p7zip-full)..."
+    apt-get update -q
+    apt-get -y -q install pigz zstd unzip zip p7zip-full
+  else
+    echo "[+] Multi-core archive tools (pigz, zstd, unzip, zip, 7z) already installed."
+  fi
+
+  echo "--> Tuning Panel .env (Guzzle 600s, max edit 16MB, auto-allocations)..."
+  set_env_var GUZZLE_TIMEOUT "600"
+  set_env_var GUZZLE_CONNECT_TIMEOUT "15"
+  set_env_var PTERODACTYL_FILES_MAX_EDIT_SIZE "16777216"
+  set_env_var PTERODACTYL_CLIENT_ALLOCATIONS_ENABLED "true"
+  set_env_var PTERODACTYL_CLIENT_ALLOCATIONS_RANGE_START "1025"
+  set_env_var PTERODACTYL_CLIENT_ALLOCATIONS_RANGE_END "65535"
+
+  echo "--> Tuning PHP ${PHP_VERSION}-FPM (2GB uploads, 900s timeout, OPcache, 24 workers)..."
+  mkdir -p "/etc/php/${PHP_VERSION}/fpm/conf.d" "/etc/php/${PHP_VERSION}/fpm/pool.d"
+  cat > "/etc/php/${PHP_VERSION}/fpm/conf.d/99-synptero-perf.ini" <<'EOF'
+upload_max_filesize = 2048M
+post_max_size = 2048M
+max_execution_time = 900
+max_input_time = 900
+memory_limit = 512M
+opcache.enable = 1
+opcache.memory_consumption = 256
+opcache.interned_strings_buffer = 16
+opcache.max_accelerated_files = 20000
+opcache.validate_timestamps = 1
+opcache.revalidate_freq = 2
+EOF
+
+  cat > "/etc/php/${PHP_VERSION}/fpm/pool.d/z-synptero.conf" <<'EOF'
+[www]
+pm = dynamic
+pm.max_children = 24
+pm.start_servers = 4
+pm.min_spare_servers = 2
+pm.max_spare_servers = 8
+request_terminate_timeout = 900s
+EOF
+
+  echo "--> Updating NGINX config (2GB upload, 900s timeout, 64k buffers)..."
+  if [[ -d "${REPO_DIR}/templates" ]]; then
+    mkdir -p "$TEMPLATE_DIR"
+    cp -f "${REPO_DIR}/templates/"*.conf "$TEMPLATE_DIR/" 2>/dev/null || true
+  fi
+  local cur_domain="${PANEL_DOMAIN:-_}"
+  if [[ "${FORWARDING_MODE:-ip-http}" == "domain-https" || "${FORWARDING_MODE:-ip-http}" == "sslip-https" ]]; then
+    write_nginx_config ssl "$cur_domain"
+  elif [[ "${FORWARDING_MODE:-ip-http}" == "domain-http" ]]; then
+    write_nginx_config http "$cur_domain"
+  else
+    write_nginx_config http "_"
+  fi
+
+  echo "--> Tuning Wings (1GB upload, disk check 300s, boot perm scan off, backup compression=${comp})..."
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    Pterodactyl\Models\Node::query()->where("upload_size", "<", 1024)->update(["upload_size" => 1024]);
+  ' 2>/dev/null || true
+  apply_wings_perf_tuning
+
+  refresh_panel_cache
+  systemctl try-restart wings 2>/dev/null || true
+  systemctl restart nginx 2>/dev/null || true
+  echo "=========================================="
+  echo "[+] Performance optimization finished at $(date)!"
+  echo "=========================================="
+  rm -f "$FILES_LOCK"
+  # Restart PHP-FPM via transient systemd unit so it does not kill this job before finishing
+  systemd-run --no-block --quiet systemctl restart "php${PHP_VERSION}-fpm" 2>/dev/null \
+    || systemctl --no-block restart "php${PHP_VERSION}-fpm" 2>/dev/null || true
+}
+
+cmd_optimize_performance() {
+  local comp="${1:-best_speed}" mode="${2:-}"
+  case "$comp" in best_speed|none|best_compression) ;; *) die "Invalid compression level: $comp" ;; esac
+  if [[ "$mode" == "--foreground" ]]; then
+    touch "$FILES_LOG" && chmod 600 "$FILES_LOG"
+    run_optimize_performance_job "$comp" 2>&1 | tee "$FILES_LOG"
+  else
+    if [[ -f "$FILES_LOCK" ]]; then
+      local fp; fp="$(cat "$FILES_LOCK" 2>/dev/null || true)"
+      [[ -n "$fp" ]] && kill -0 "$fp" 2>/dev/null && die "Another file/optimizer job is already running (PID ${fp})."
+    fi
+    : > "$FILES_LOG" && chmod 600 "$FILES_LOG"
+    nohup /usr/local/sbin/synptero-ctl _run-optimize-performance "$comp" >> "$FILES_LOG" 2>&1 </dev/null &
+    echo "Performance optimization started in background (watch the log below — finishes in ~10–20s)."
+  fi
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: list-server-files <server_uuid>
+#   Lists top-level folders & archives inside /var/lib/pterodactyl/volumes/<uuid>
+# -----------------------------------------------------------------------------
+cmd_list_server_files() {
+  local uuid="${1:-}"
+  valid_uuid "$uuid" || die "Invalid server UUID."
+  local base="/var/lib/pterodactyl/volumes/${uuid}"
+  [[ -d "$base" ]] || die "Server directory not found yet (boot the server once first)."
+
+  php -r '
+    $base = $argv[1];
+    $dirs = ["."];
+    $archives = [];
+    foreach (@scandir($base) ?: [] as $item) {
+      if ($item === "." || $item === "..") continue;
+      $full = $base . "/" . $item;
+      if (is_dir($full) && !is_link($full)) {
+        $dirs[] = $item;
+      } elseif (is_file($full) && preg_match("/\.(zip|tar|tar\.gz|tgz|tar\.zst|tar\.bz2|tar\.xz|7z)$/i", $item)) {
+        $archives[] = [
+          "name" => $item,
+          "size_mb" => round((@filesize($full) ?: 0) / 1048576, 1),
+        ];
+      }
+    }
+    sort($dirs);
+    usort($archives, fn($a, $b) => strcmp($a["name"], $b["name"]));
+    echo json_encode(["dirs" => $dirs, "archives" => $archives], JSON_UNESCAPED_SLASHES);
+  ' "$base"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommands: fast-archive / fast-extract / files-log (multi-core background!)
+# -----------------------------------------------------------------------------
+run_fast_archive_job() {
+  local uuid="$1" src="$2" fmt="$3" out_name="$4"
+  echo "$$" > "$FILES_LOCK"
+  trap 'rm -f "$FILES_LOCK"' EXIT
+
+  local base="/var/lib/pterodactyl/volumes/${uuid}"
+  local real_base real_src
+  real_base="$(realpath "$base")"
+  real_src="$(realpath "${base}/${src}")"
+  [[ "$real_src" == "$real_base" || "$real_src" == "${real_base}/"* ]] || die "Path escapes server directory."
+  [[ -e "$real_src" ]] || die "Source path does not exist: ${src}"
+
+  local stamp
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  local clean_out="${out_name:-archive-${stamp}}"
+  clean_out="${clean_out%.tar.gz}"; clean_out="${clean_out%.tgz}"; clean_out="${clean_out%.tar.zst}"; clean_out="${clean_out%.tar}"; clean_out="${clean_out%.zip}"
+
+  echo "=========================================="
+  echo "[SynPtero Fast Archive] Started: $(date)"
+  echo "  Server: ${uuid}"
+  echo "  Source: ${src}"
+  echo "  Format: ${fmt} (multi-core)"
+  echo "=========================================="
+
+  cd "$real_base"
+  local final_file=""
+  case "$fmt" in
+    tar.gz)
+      final_file="${clean_out}.tar.gz"
+      if command -v pigz >/dev/null 2>&1; then
+        echo "--> Compressing with multi-core pigz (all CPU cores)..."
+        tar --exclude="./${final_file}" -cf - "$src" | pigz -1 > "${real_base}/${final_file}"
+      else
+        tar --exclude="./${final_file}" -czf "${real_base}/${final_file}" "$src"
+      fi
+      ;;
+    tar.zst)
+      final_file="${clean_out}.tar.zst"
+      echo "--> Compressing with multi-core zstd..."
+      tar --exclude="./${final_file}" -cf - "$src" | zstd -T0 -1 -o "${real_base}/${final_file}"
+      ;;
+    tar)
+      final_file="${clean_out}.tar"
+      echo "--> Archiving uncompressed (maximum disk speed)..."
+      tar --exclude="./${final_file}" -cf "${real_base}/${final_file}" "$src"
+      ;;
+    zip)
+      final_file="${clean_out}.zip"
+      echo "--> Zipping (fast level 1)..."
+      zip -1 -q -r "${real_base}/${final_file}" "$src" -x "${final_file}"
+      ;;
+    *)
+      die "Unsupported format: $fmt"
+      ;;
+  esac
+
+  id -u pterodactyl >/dev/null 2>&1 && chown pterodactyl:pterodactyl "${real_base}/${final_file}" || true
+  local size_h
+  size_h="$(du -h "${real_base}/${final_file}" | awk '{print $1}')"
+  echo "[+] Done! Created ${final_file} (${size_h}) at $(date)"
+}
+
+run_fast_extract_job() {
+  local uuid="$1" archive="$2" dest="$3"
+  echo "$$" > "$FILES_LOCK"
+  trap 'rm -f "$FILES_LOCK"' EXIT
+
+  local base="/var/lib/pterodactyl/volumes/${uuid}"
+  local real_base real_arc real_dest
+  real_base="$(realpath "$base")"
+  real_arc="$(realpath "${base}/${archive}")"
+  [[ "$real_arc" == "${real_base}/"* && -f "$real_arc" ]] || die "Archive not found inside server directory: ${archive}"
+
+  mkdir -p "${real_base}/${dest}"
+  real_dest="$(realpath "${real_base}/${dest}")"
+  [[ "$real_dest" == "$real_base" || "$real_dest" == "${real_base}/"* ]] || die "Destination escapes server directory."
+
+  echo "=========================================="
+  echo "[SynPtero Fast Extract] Started: $(date)"
+  echo "  Server:  ${uuid}"
+  echo "  Archive: ${archive} ($(du -h "$real_arc" | awk '{print $1}'))"
+  echo "  Dest:    ${dest}"
+  echo "=========================================="
+
+  local lower="${archive,,}"
+  case "$lower" in
+    *.tar.gz|*.tgz)
+      if command -v pigz >/dev/null 2>&1; then
+        echo "--> Extracting with multi-core pigz..."
+        pigz -dc "$real_arc" | tar -xf - -C "$real_dest"
+      else
+        tar -xzf "$real_arc" -C "$real_dest"
+      fi
+      ;;
+    *.tar.zst)
+      echo "--> Extracting with multi-core zstd..."
+      zstd -d -T0 -c "$real_arc" | tar -xf - -C "$real_dest"
+      ;;
+    *.tar.bz2)
+      tar -xjf "$real_arc" -C "$real_dest"
+      ;;
+    *.tar.xz)
+      tar -xJf "$real_arc" -C "$real_dest"
+      ;;
+    *.tar)
+      tar -xf "$real_arc" -C "$real_dest"
+      ;;
+    *.zip)
+      echo "--> Extracting zip..."
+      unzip -q -o "$real_arc" -d "$real_dest"
+      ;;
+    *.7z)
+      echo "--> Extracting 7z..."
+      7z x -y "-o${real_dest}" "$real_arc" >/dev/null
+      ;;
+    *)
+      die "Unsupported archive format: ${archive}"
+      ;;
+  esac
+
+  echo "--> Fixing file ownership for pterodactyl..."
+  id -u pterodactyl >/dev/null 2>&1 && chown -R pterodactyl:pterodactyl "$real_dest" || true
+  echo "[+] Extraction complete at $(date)!"
+}
+
+cmd_fast_archive() {
+  local uuid="${1:-}" src="${2:-.}" fmt="${3:-tar.gz}" out_name="${4:-}"
+  valid_uuid "$uuid" || die "Invalid server UUID."
+  valid_rel_path "$src" || die "Invalid source path."
+  case "$fmt" in tar.gz|tar.zst|tar|zip) ;; *) die "Invalid archive format." ;; esac
+  if [[ -n "$out_name" ]]; then
+    [[ "$out_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "Invalid output filename."
+  fi
+  if [[ -f "$FILES_LOCK" ]]; then
+    local fp; fp="$(cat "$FILES_LOCK" 2>/dev/null || true)"
+    [[ -n "$fp" ]] && kill -0 "$fp" 2>/dev/null && die "Another archive/extract job is already running (PID ${fp})."
+  fi
+  : > "$FILES_LOG" && chmod 600 "$FILES_LOG"
+  nohup /usr/local/sbin/synptero-ctl _run-fast-archive "$uuid" "$src" "$fmt" "$out_name" >> "$FILES_LOG" 2>&1 </dev/null &
+  echo "Fast multi-core archive started in background (${src} -> ${fmt})."
+}
+
+cmd_fast_extract() {
+  local uuid="${1:-}" archive="${2:-}" dest="${3:-.}"
+  valid_uuid "$uuid" || die "Invalid server UUID."
+  valid_rel_path "$archive" || die "Invalid archive path."
+  valid_rel_path "$dest" || die "Invalid destination path."
+  if [[ -f "$FILES_LOCK" ]]; then
+    local fp; fp="$(cat "$FILES_LOCK" 2>/dev/null || true)"
+    [[ -n "$fp" ]] && kill -0 "$fp" 2>/dev/null && die "Another archive/extract job is already running (PID ${fp})."
+  fi
+  : > "$FILES_LOG" && chmod 600 "$FILES_LOG"
+  nohup /usr/local/sbin/synptero-ctl _run-fast-extract "$uuid" "$archive" "$dest" >> "$FILES_LOG" 2>&1 </dev/null &
+  echo "Fast multi-core extraction started in background (${archive} -> ${dest})."
+}
+
+cmd_files_log() {
+  local running="false"
+  if [[ -f "$FILES_LOCK" ]]; then
+    local fp; fp="$(cat "$FILES_LOCK" 2>/dev/null || true)"
+    [[ -n "$fp" ]] && kill -0 "$fp" 2>/dev/null && running="true"
+  fi
+  local log_text=""
+  [[ -f "$FILES_LOG" ]] && log_text="$(tail -n 200 "$FILES_LOG" 2>/dev/null || true)"
+  php -r 'echo json_encode(["running" => ($argv[1] === "true"), "log" => $argv[2]], JSON_UNESCAPED_SLASHES);' "$running" "$log_text"
+}
+
+# -----------------------------------------------------------------------------
+# Subcommand: cleanup / restart-services / reboot
+# -----------------------------------------------------------------------------
+cmd_cleanup() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get autoremove --purge -y -q >/dev/null 2>&1 || true
+  apt-get autoclean -y -q >/dev/null 2>&1 || true
+  if command -v docker >/dev/null 2>&1; then
+    docker container prune -f >/dev/null 2>&1 || true
+    docker image prune -f >/dev/null 2>&1 || true
+  fi
+  refresh_panel_cache
+  systemctl try-restart pteroq wings 2>/dev/null || true
+  echo "Cleanup completed: removed unused apt packages, pruned dangling Docker resources, cleared Panel caches, and restarted workers."
+}
+
+cmd_restart_services() {
+  nohup bash -c "sleep 1 && systemctl restart nginx php${PHP_VERSION}-fpm pteroq && systemctl try-restart wings synptero-tunnel playit" >/dev/null 2>&1 </dev/null &
+  echo "Scheduled restart of NGINX, PHP-FPM, queue worker, Wings, playit.gg, and active tunnel."
+}
+
+cmd_reboot() {
+  nohup bash -c 'sleep 2 && /sbin/reboot' >/dev/null 2>&1 </dev/null &
+  echo "Server reboot scheduled in 2 seconds. Panel will come back online shortly."
+}
+
+# -----------------------------------------------------------------------------
+# Dispatch
+# -----------------------------------------------------------------------------
+[[ $EUID -eq 0 ]] || die "synptero-ctl must be run as root."
+SUBCMD="${1:-}"
+shift || true
+
+case "$SUBCMD" in
+  status)                cmd_status ;;
+  configure-network)     cmd_configure_network "$@" ;;
+  update-settings)       cmd_update_settings "$@" ;;
+  update-mail)           cmd_update_mail "$@" ;;
+  rotate-db-password)    cmd_rotate_db_password "$@" ;;
+  set-git-token)         cmd_set_git_token "$@" ;;
+  sync-wings)            cmd_sync_wings "$@" ;;
+  update-node-resources) cmd_update_node_resources "$@" ;;
+  allocate-preset)       cmd_allocate_preset "$@" ;;
+  allocate-ports)        cmd_allocate_ports "$@" ;;
+  update-alias)          cmd_update_alias "$@" ;;
+  setup-db-host)         cmd_setup_db_host "$@" ;;
+  firewall)              cmd_firewall "$@" ;;
+  playit)                cmd_playit "$@" ;;
+  _playit-wait-claim)    playit_wait_claim "$@" ;;
+  service-action)        cmd_service_action "$@" ;;
+  service-log)           cmd_service_log "$@" ;;
+  update)                cmd_update "$@" ;;
+  _run-update)           run_update_job "$@" ;;
+  update-log)            cmd_update_log ;;
+  import-eggs)           cmd_import_eggs "$@" ;;
+  _run-import-eggs)      run_import_eggs_job ;;
+  eggs-log)              cmd_eggs_log ;;
+  optimize-performance)      cmd_optimize_performance "$@" ;;
+  _run-optimize-performance) run_optimize_performance_job "$@" ;;
+  list-server-files)     cmd_list_server_files "$@" ;;
+  fast-archive)          cmd_fast_archive "$@" ;;
+  _run-fast-archive)     run_fast_archive_job "$@" ;;
+  fast-extract)          cmd_fast_extract "$@" ;;
+  _run-fast-extract)     run_fast_extract_job "$@" ;;
+  files-log)             cmd_files_log ;;
+  cleanup)               cmd_cleanup ;;
+  restart-services)      cmd_restart_services ;;
+  reboot)                cmd_reboot ;;
+  *)
+    echo "Usage: synptero-ctl {status|configure-network|update-settings|update-mail|rotate-db-password|update-node-resources|allocate-ports|update-alias|setup-db-host|firewall|service-action|service-log|update|update-log|cleanup|restart-services|reboot}" >&2
+    exit 1
+    ;;
+esac

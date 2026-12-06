@@ -1,0 +1,12 @@
+# Force Unix line endings so scripts and extensions run cleanly on Linux even when edited on Windows
+* text=auto eol=lf
+*.sh text eol=lf
+scripts/synptero-ctl text eol=lf
+*.conf text eol=lf
+*.env text eol=lf
+*.php text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.pteroext binary
+*.tar.gz binary
+*.png binary

@@ -1,0 +1,32 @@
+{
+    "id": "synptero",
+    "name": "SynPtero Control",
+    "version": "1.0.0",
+    "description": "Manage domain and HTTP/HTTPS forwarding, Cloudflare Tunnels, preinstalled database hosts, main node port allocations, system updates, and maintenance from one Admin tab.",
+    "author": "SynPtero",
+    "icon": "icon.png",
+    "requires": {
+        "panel": "^2.0.0-dev",
+        "php": "^8.3"
+    },
+    "provider": "SynPtero\\SynPteroProvider",
+    "autoload": {
+        "SynPtero\\": "src"
+    },
+    "ui": {
+        "entry": "dist/client.js",
+        "mode": "native",
+        "screens": [
+            {
+                "id": "control",
+                "area": "admin",
+                "path": "synptero",
+                "nav": {
+                    "label": "SynPtero",
+                    "order": 1,
+                    "icon": "sliders-horizontal"
+                }
+            }
+        ]
+    }
+}

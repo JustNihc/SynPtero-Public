@@ -234,6 +234,21 @@ export default function ControlScreen() {
     const filesRunningRef = useRef(false);
     const selServerUuidRef = useRef('');
 
+    // Subdomain Manager
+    const [subData, setSubData] = useState({ cloudflare_configured: false, domains: [], records: [] });
+    const [cfDnsToken, setCfDnsToken] = useState('');
+    const [cfDefaultTarget, setCfDefaultTarget] = useState('');
+    const [manualDomain, setManualDomain] = useState('');
+    const [manualTarget, setManualTarget] = useState('');
+    const [subServerId, setSubServerId] = useState('');
+    const [subPrefix, setSubPrefix] = useState('');
+    const [subDomain, setSubDomain] = useState('');
+    const [subSrvType, setSubSrvType] = useState('minecraft');
+    const [subCustomSvc, setSubCustomSvc] = useState('');
+    const [subCustomProto, setSubCustomProto] = useState('tcp');
+    const [subTarget, setSubTarget] = useState('');
+    const [subUpdateAlias, setSubUpdateAlias] = useState(true);
+
     useEffect(() => {
         selServerUuidRef.current = selServerUuid;
     }, [selServerUuid]);
@@ -384,12 +399,26 @@ export default function ControlScreen() {
         }
     }, []);
 
+    const fetchSubdomains = useCallback(async () => {
+        try {
+            const res = await http.get(`${API}/subdomains`);
+            const sd = res.data || { cloudflare_configured: false, domains: [], records: [] };
+            setSubData(sd);
+            if (sd.domains && sd.domains.length > 0) {
+                setSubDomain((prev) => prev || sd.domains[0].domain);
+            }
+        } catch {
+            // ignore transient errors
+        }
+    }, []);
+
     useEffect(() => {
         fetchStatus();
         fetchUpdateLog();
         fetchEggsLog();
         fetchFilesLog();
-    }, [fetchStatus, fetchUpdateLog, fetchEggsLog, fetchFilesLog]);
+        fetchSubdomains();
+    }, [fetchStatus, fetchUpdateLog, fetchEggsLog, fetchFilesLog, fetchSubdomains]);
 
     useEffect(() => {
         if (tab === 'files' && selServerUuid) {
@@ -438,6 +467,9 @@ export default function ControlScreen() {
             toast.success(msg);
             if (!opts.skipRefresh) {
                 try { await fetchStatus(); } catch { /* port/scheme may have just switched */ }
+                if (tab === 'subdomains') {
+                    try { await fetchSubdomains(); } catch { /* ignore */ }
+                }
             }
         } catch (err) {
             const msg = err?.response?.data?.message || httpErrorToHuman(err);
@@ -586,6 +618,7 @@ export default function ControlScreen() {
                 ['forwarding', 'Outside Forwarding & SSL'],
                 ['account', `Accounts & Settings (${users.length})`],
                 ['node', 'Main Node & Ports'],
+                ['subdomains', `Subdomains (${(subData.records || []).length})`],
                 ['files', filesRunning ? 'Fast Files (Working...)' : 'Fast Files & Performance'],
                 ['databases', 'Database Hosts'],
                 ['eggs', eggsRunning ? 'Egg Library (Syncing...)' : `Egg Library (${eggsTotal})`],
@@ -1433,6 +1466,347 @@ export default function ControlScreen() {
                             disabled: busy,
                             onClick: () => runAction(() => http.post(`${API}/node-sync-wings`, { node_id: mainNode.id }), 'Wings config.yml synced & restarted.'),
                         }, 'Re-Sync Wings config.yml Only')
+                    )
+                )
+            )
+        ),
+
+        // =====================================================================
+        // TAB: Server Subdomain Manager (Cloudflare Auto-DNS + Manual Alias)
+        // =====================================================================
+        tab === 'subdomains' && h('div', null,
+            // Card 1: Create Server Subdomain
+            h('div', { className: 'sp-card' },
+                h('h3', null, 'Create Server Subdomain'),
+                h('p', { className: 'sp-desc' },
+                    'Give any game server a clean address like hub.yourdomain.com (with automatic SRV records for Minecraft, TeamSpeak, or FiveM so players never need to type a port!). Automatically creates DNS records in Cloudflare if connected, and updates the server address inside Pterodactyl.'
+                ),
+                (subData.domains || []).length === 0 && h('div', { className: 'sp-alert warn' },
+                    'Add a domain below first (connect Cloudflare for automatic DNS, or add any custom/manual domain).'
+                ),
+                h('form', {
+                    onSubmit: (e) => {
+                        e.preventDefault();
+                        const sid = Number(subServerId || (servers[0] && servers[0].id) || 0);
+                        const dom = subDomain || ((subData.domains || [])[0] && subData.domains[0].domain) || '';
+                        runAction(async () => {
+                            const res = await http.post(`${API}/subdomains/create`, {
+                                server_id: sid,
+                                subdomain: subPrefix.trim(),
+                                domain: dom,
+                                srv_type: subSrvType,
+                                custom_service: subSrvType === 'custom' ? subCustomSvc.trim() : '',
+                                custom_proto: subSrvType === 'custom' ? subCustomProto : 'tcp',
+                                target: subTarget.trim(),
+                                update_alias: subUpdateAlias,
+                            });
+                            setSubPrefix('');
+                            setSubTarget('');
+                            await fetchSubdomains();
+                            return res;
+                        }, 'Server subdomain created.');
+                    },
+                },
+                    h('div', { className: 'sp-form-row' },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Server'),
+                            h('select', {
+                                className: 'sp-input',
+                                required: true,
+                                value: subServerId || (servers[0] ? String(servers[0].id) : ''),
+                                onChange: (e) => setSubServerId(e.target.value),
+                            },
+                                servers.length === 0
+                                    ? h('option', { value: '' }, 'No servers created yet')
+                                    : servers.map((s) =>
+                                        h('option', { key: s.id, value: String(s.id) },
+                                            `${s.name} (${s.short}${s.port ? ` • port ${s.port}` : ''})`
+                                        )
+                                    )
+                            )
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Subdomain Prefix (e.g. play, hub, smp)'),
+                            h('input', {
+                                className: 'sp-input',
+                                required: true,
+                                value: subPrefix,
+                                placeholder: 'hub',
+                                onChange: (e) => setSubPrefix(e.target.value),
+                            })
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Base Domain'),
+                            h('select', {
+                                className: 'sp-input',
+                                required: true,
+                                value: subDomain || ((subData.domains || [])[0] ? subData.domains[0].domain : ''),
+                                onChange: (e) => setSubDomain(e.target.value),
+                            },
+                                (subData.domains || []).length === 0
+                                    ? h('option', { value: '' }, 'Add a domain below first')
+                                    : (subData.domains || []).map((d) =>
+                                        h('option', { key: d.domain, value: d.domain },
+                                            `${d.domain} (${d.provider === 'cloudflare' ? 'Cloudflare Auto-DNS' : 'Manual DNS'})`
+                                        )
+                                    )
+                            )
+                        )
+                    ),
+                    h('div', { className: 'sp-form-row' },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Protocol / SRV Record Preset'),
+                            h('select', {
+                                className: 'sp-input',
+                                value: subSrvType,
+                                onChange: (e) => setSubSrvType(e.target.value),
+                            },
+                                h('option', { value: 'minecraft' }, 'Minecraft Java (_minecraft._tcp SRV + A/CNAME — no port needed!)'),
+                                h('option', { value: 'none' }, 'A / CNAME Only (Bedrock, Rust, Web Apps, Bots, Proxy)'),
+                                h('option', { value: 'teamspeak' }, 'TeamSpeak 3 (_ts3._udp SRV + A/CNAME)'),
+                                h('option', { value: 'fivem' }, 'FiveM (_cfx._udp SRV + A/CNAME)'),
+                                h('option', { value: 'custom' }, 'Custom SRV Service')
+                            )
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Target IP or Hostname Override (optional — defaults to domain target / Public IP)'),
+                            h('input', {
+                                className: 'sp-input',
+                                value: subTarget,
+                                placeholder: sys.public_ip || 'e.g. 203.0.113.10 or my-tunnel.ply.gg',
+                                onChange: (e) => setSubTarget(e.target.value),
+                            })
+                        )
+                    ),
+                    subSrvType === 'custom' && h('div', { className: 'sp-form-row' },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Custom SRV Service (e.g. _mumble)'),
+                            h('input', { className: 'sp-input', required: true, value: subCustomSvc, placeholder: '_mumble', onChange: (e) => setSubCustomSvc(e.target.value) })
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'SRV Transport Protocol'),
+                            h('select', { className: 'sp-input', value: subCustomProto, onChange: (e) => setSubCustomProto(e.target.value) },
+                                h('option', { value: 'tcp' }, 'TCP (_tcp)'),
+                                h('option', { value: 'udp' }, 'UDP (_udp)')
+                            )
+                        )
+                    ),
+                    h('label', { className: 'sp-checkbox', style: { marginBottom: '0.9rem' } },
+                        h('input', {
+                            type: 'checkbox',
+                            checked: subUpdateAlias,
+                            onChange: (e) => setSubUpdateAlias(e.target.checked),
+                        }),
+                        'Also set this subdomain as the server\'s display address (ip_alias) in Pterodactyl'
+                    ),
+                    subPrefix.trim() && (subDomain || ((subData.domains || [])[0] && subData.domains[0].domain)) && h('div', { className: 'sp-alert info' },
+                        'Preview: ',
+                        h('strong', null, `${subPrefix.trim().toLowerCase()}.${subDomain || subData.domains[0].domain}`),
+                        subSrvType === 'minecraft' ? ' (Minecraft players connect with NO port required!)' : ''
+                    ),
+                    h('div', { className: 'sp-actions' },
+                        h('button', {
+                            type: 'submit',
+                            className: 'sp-btn',
+                            disabled: busy || servers.length === 0 || (subData.domains || []).length === 0 || !subPrefix.trim(),
+                        }, 'Create Server Subdomain')
+                    )
+                )
+            ),
+
+            // Card 2: Active Server Subdomains Table
+            h('div', { className: 'sp-card' },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem', flexWrap: 'wrap', gap: '0.5rem' } },
+                    h('h3', { style: { margin: 0 } }, `Active Server Subdomains (${(subData.records || []).length})`),
+                    h('button', { type: 'button', className: 'sp-btn sm secondary', disabled: busy, onClick: fetchSubdomains }, 'Refresh List')
+                ),
+                (subData.records || []).length === 0
+                    ? h('p', { className: 'sp-desc', style: { marginBottom: 0 } }, 'No server subdomains created yet.')
+                    : h('div', { style: { overflowX: 'auto' } },
+                        h('table', { className: 'sp-table' },
+                            h('thead', null,
+                                h('tr', null,
+                                    h('th', null, 'Subdomain'),
+                                    h('th', null, 'Server & Port'),
+                                    h('th', null, 'DNS Records'),
+                                    h('th', null, 'Status'),
+                                    h('th', null, 'Action')
+                                )
+                            ),
+                            h('tbody', null,
+                                (subData.records || []).map((r) =>
+                                    h('tr', { key: r.id },
+                                        h('td', null, h('strong', null, r.fqdn)),
+                                        h('td', null, `${r.server_name || `#${r.server_id}`} :${r.live_port || r.port}`),
+                                        h('td', { style: { fontFamily: 'monospace', fontSize: '0.78rem' } },
+                                            h('div', null, `${r.record_type || 'A'} → ${r.target}`),
+                                            r.srv_name && h('div', { style: { color: 'var(--muted-foreground, #94a3b8)' } },
+                                                `SRV ${r.srv_name} → 0 5 ${r.port} ${r.fqdn}`
+                                            )
+                                        ),
+                                        h('td', null,
+                                            h('span', { className: `sp-badge ${r.dns_synced ? 'ok' : 'warn'}` },
+                                                r.dns_synced ? 'Cloudflare Synced' : 'Manual DNS'
+                                            )
+                                        ),
+                                        h('td', null,
+                                            h('button', {
+                                                type: 'button',
+                                                className: 'sp-btn sm danger',
+                                                disabled: busy,
+                                                onClick: () => runAction(async () => {
+                                                    const res = await http.post(`${API}/subdomains/delete`, { id: r.id });
+                                                    await fetchSubdomains();
+                                                    return res;
+                                                }, `Deleted ${r.fqdn}.`),
+                                            }, 'Delete')
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+            ),
+
+            // Card 3: Domain & Cloudflare Auto-DNS Setup
+            h('div', { className: 'sp-card' },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem', flexWrap: 'wrap', gap: '0.5rem' } },
+                    h('h3', { style: { margin: 0 } }, 'Domains & Cloudflare Auto-DNS Setup'),
+                    h('span', { className: `sp-badge ${subData.cloudflare_configured ? 'ok' : 'muted'}` },
+                        subData.cloudflare_configured ? 'Cloudflare API Connected' : 'Cloudflare Not Connected'
+                    )
+                ),
+                h('p', { className: 'sp-desc' },
+                    'Option A (Automatic): Connect a Cloudflare API Token (Permission: Zone → DNS → Edit) to auto-import all your domains and create/delete A, CNAME, and SRV records in one click. Option B (Manual / playit.gg): Add any domain below to track subdomains and set Pterodactyl server aliases.'
+                ),
+                h('form', {
+                    style: { marginBottom: '1.1rem' },
+                    onSubmit: (e) => {
+                        e.preventDefault();
+                        runAction(async () => {
+                            const res = await http.post(`${API}/subdomains/cloudflare`, {
+                                token: cfDnsToken.trim(),
+                                default_target: (cfDefaultTarget || sys.public_ip || '').trim(),
+                            });
+                            setCfDnsToken('');
+                            await fetchSubdomains();
+                            return res;
+                        }, 'Cloudflare zones synced.');
+                    },
+                },
+                    h('div', { className: 'sp-form-row', style: { alignItems: 'end' } },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Cloudflare API Token (Zone:DNS:Edit — encrypted on disk)'),
+                            h('input', {
+                                className: 'sp-input',
+                                type: 'password',
+                                value: cfDnsToken,
+                                placeholder: subData.cloudflare_configured ? 'Leave blank to re-sync zones with saved token' : 'Paste Cloudflare API token...',
+                                onChange: (e) => setCfDnsToken(e.target.value),
+                            })
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Default Target IP / Hostname for Zones'),
+                            h('input', {
+                                className: 'sp-input',
+                                value: cfDefaultTarget,
+                                placeholder: sys.public_ip || 'Server Public IP or CNAME host',
+                                onChange: (e) => setCfDefaultTarget(e.target.value),
+                            })
+                        ),
+                        h('div', { className: 'sp-actions' },
+                            h('button', { type: 'submit', className: 'sp-btn', disabled: busy || (!cfDnsToken.trim() && !subData.cloudflare_configured) },
+                                subData.cloudflare_configured ? 'Re-Sync Cloudflare Zones' : 'Connect & Import Zones'
+                            ),
+                            subData.cloudflare_configured && h('button', {
+                                type: 'button',
+                                className: 'sp-btn secondary',
+                                disabled: busy,
+                                onClick: () => runAction(async () => {
+                                    const res = await http.post(`${API}/subdomains/cloudflare`, { clear: true });
+                                    await fetchSubdomains();
+                                    return res;
+                                }, 'Cloudflare token cleared.'),
+                            }, 'Disconnect')
+                        )
+                    )
+                ),
+                h('form', {
+                    style: { paddingTop: '0.9rem', borderTop: '1px solid var(--border, rgba(255,255,255,0.08))' },
+                    onSubmit: (e) => {
+                        e.preventDefault();
+                        runAction(async () => {
+                            const res = await http.post(`${API}/subdomains/domains`, {
+                                domain: manualDomain.trim(),
+                                default_target: (manualTarget || sys.public_ip || '').trim(),
+                            });
+                            setManualDomain('');
+                            setManualTarget('');
+                            await fetchSubdomains();
+                            return res;
+                        }, 'Domain saved.');
+                    },
+                },
+                    h('div', { className: 'sp-form-row', style: { alignItems: 'end', marginBottom: 0 } },
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Add Manual Domain (or update a domain\'s default target)'),
+                            h('input', {
+                                className: 'sp-input',
+                                required: true,
+                                value: manualDomain,
+                                placeholder: 'yourdomain.com or playit.plus',
+                                onChange: (e) => setManualDomain(e.target.value),
+                            })
+                        ),
+                        h('div', { className: 'sp-field' },
+                            h('label', null, 'Default Target IP / CNAME'),
+                            h('input', {
+                                className: 'sp-input',
+                                value: manualTarget,
+                                placeholder: sys.public_ip || 'Public IP or playit address',
+                                onChange: (e) => setManualTarget(e.target.value),
+                            })
+                        ),
+                        h('div', { className: 'sp-actions' },
+                            h('button', { type: 'submit', className: 'sp-btn secondary', disabled: busy || !manualDomain.trim() }, 'Add / Update Domain')
+                        )
+                    )
+                ),
+                (subData.domains || []).length > 0 && h('div', { style: { overflowX: 'auto', marginTop: '1rem' } },
+                    h('table', { className: 'sp-table' },
+                        h('thead', null,
+                            h('tr', null,
+                                h('th', null, 'Domain'),
+                                h('th', null, 'DNS Mode'),
+                                h('th', null, 'Default Target'),
+                                h('th', null, 'Action')
+                            )
+                        ),
+                        h('tbody', null,
+                            (subData.domains || []).map((d) =>
+                                h('tr', { key: d.domain },
+                                    h('td', null, h('strong', null, d.domain)),
+                                    h('td', null,
+                                        h('span', { className: `sp-badge ${d.provider === 'cloudflare' ? 'ok' : 'muted'}` },
+                                            d.provider === 'cloudflare' ? 'Cloudflare Auto-DNS' : 'Manual DNS'
+                                        )
+                                    ),
+                                    h('td', { style: { fontFamily: 'monospace', fontSize: '0.82rem' } }, d.default_target || sys.public_ip || '—'),
+                                    h('td', null,
+                                        h('button', {
+                                            type: 'button',
+                                            className: 'sp-btn sm danger',
+                                            disabled: busy,
+                                            onClick: () => runAction(async () => {
+                                                const res = await http.post(`${API}/subdomains/domains/delete`, { domain: d.domain });
+                                                await fetchSubdomains();
+                                                return res;
+                                            }, `Removed ${d.domain}.`),
+                                        }, 'Remove')
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )

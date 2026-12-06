@@ -109,7 +109,7 @@ Available options in `config.env` (`config.env` is git-ignored so secrets are ne
 
 ## In-Panel Control Center (`Admin → SynPtero`)
 
-Everything is organized into **8 tabs** inside **Admin → SynPtero** (`/panel/synptero`), strictly restricted to root admin accounts. Click any section below to inspect details:
+Everything is organized into **9 tabs** inside **Admin → SynPtero** (`/panel/synptero`), strictly restricted to root admin accounts. Click any section below to inspect details:
 
 <details>
 <summary><strong>1. Outside Forwarding &amp; SSL</strong> — playit.gg, Cloudflare Tunnels, sslip.io, or Custom Domain HTTPS</summary>
@@ -141,7 +141,15 @@ Everything is organized into **8 tabs** inside **Admin → SynPtero** (`/panel/s
 </details>
 
 <details>
-<summary><strong>4. Fast Files &amp; Performance</strong> — 2 GB uploads, 900s timeouts &amp; multi-core Archive/Extract</summary>
+<summary><strong>4. Subdomain Manager</strong> — One-click server subdomains with Cloudflare Auto-DNS (A/CNAME + SRV) &amp; Manual mode</summary>
+
+- Connect a **Cloudflare API Token** (`Zone:DNS:Edit`, encrypted at rest) to auto-import all your active domains and automatically create/delete `A` / `CNAME` + `SRV` records (`_minecraft._tcp`, `_ts3._udp`, `_cfx._udp`, or custom SRV) so players join with `hub.yourdomain.com` without typing a port.
+- Also works without Cloudflare in **Manual / Alias mode** (updates the server's Pterodactyl display address and shows the exact DNS records to copy).
+
+</details>
+
+<details>
+<summary><strong>5. Fast Files &amp; Performance</strong> — 2 GB uploads, 900s timeouts &amp; multi-core Archive/Extract</summary>
 
 - **One-Click Large-File Optimizer:** Raises NGINX &amp; PHP uploads to 2 GB (900s timeout, OPcache, 64k FastCGI buffers), Panel→Wings Guzzle timeout to 600s, Wings upload to 1 GB, disables slow boot permission scans, and tunes backup compression.
 - **Fast Multi-Core Archive &amp; Extract:** Uses `pigz`, `zstd`, `unzip`, `7z`, and `.tar` across all CPU cores in the background with automatic ownership repair—handling 10+ GB worlds and modpacks with zero browser timeouts.
@@ -149,7 +157,7 @@ Everything is organized into **8 tabs** inside **Admin → SynPtero** (`/panel/s
 </details>
 
 <details>
-<summary><strong>5. Database Hosts</strong> — Preinstalled MariaDB hosts &amp; one-click credential rotation</summary>
+<summary><strong>6. Database Hosts</strong> — Preinstalled MariaDB hosts &amp; one-click credential rotation</summary>
 
 - Ready out of the box with `Local MariaDB (Container)` (`172.18.0.1:3306`) and `Host MariaDB (Server IP)`.
 - Rotate the MariaDB username and password across MariaDB grants, Panel `.env`, and all registered Database Hosts in one click.
@@ -157,7 +165,7 @@ Everything is organized into **8 tabs** inside **Admin → SynPtero** (`/panel/s
 </details>
 
 <details>
-<summary><strong>6. Egg Library</strong> — ~320 official eggs preinstalled &amp; color-coded by Tag</summary>
+<summary><strong>7. Egg Library</strong> — ~320 official eggs preinstalled &amp; color-coded by Tag</summary>
 
 - Pre-imports the official catalog from `eggs.pterodactyl.io` grouped into **Minecraft**, **Minecraft: Bedrock**, **Game Servers**, **Survival &amp; Sandbox**, **Source Engine**, **Garry's Mod**, **Rust**, **FiveM**, **Discord &amp; Chat Bots**, **Databases**, **Voice Servers**, **Web Apps &amp; Runtimes**, and **Applications &amp; Tools**.
 - Re-sync newly released official eggs anytime in one click.
@@ -165,7 +173,7 @@ Everything is organized into **8 tabs** inside **Admin → SynPtero** (`/panel/s
 </details>
 
 <details>
-<summary><strong>7. Firewall, Services &amp; Logs</strong> — Safe UFW presets, service controls &amp; live browser logs</summary>
+<summary><strong>8. Firewall, Services &amp; Logs</strong> — Safe UFW presets, service controls &amp; live browser logs</summary>
 
 - Toggle UFW with safe presets (keeps SSH, Panel, Wings, and game ports reachable) and open/remove custom ports.
 - Start, stop, or restart NGINX, PHP-FPM, MariaDB, Redis, Queue Worker, Wings, Docker, playit.gg, and Cloudflared.
@@ -174,7 +182,7 @@ Everything is organized into **8 tabs** inside **Admin → SynPtero** (`/panel/s
 </details>
 
 <details>
-<summary><strong>8. Updates &amp; Cleanup</strong> — One-click background updates, Safe Cleanup &amp; Reboot</summary>
+<summary><strong>9. Updates &amp; Cleanup</strong> — One-click background updates, Safe Cleanup &amp; Reboot</summary>
 
 - Update **Everything**, **Panel v2**, **Wings**, **SynPtero Extension**, or **OS Packages** in the background with live log streaming, run **Safe Cleanup**, or **Reboot Server** cleanly.
 

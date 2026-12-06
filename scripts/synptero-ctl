@@ -316,7 +316,10 @@ write_nginx_config() {
     rm -f "$bak"
   fi
 
+  local lan_ip_val
+  lan_ip_val="$(detect_lan_ip)"
   sed -e "s|__DOMAIN__|${domain}|g" \
+      -e "s|__LAN_IP__|${lan_ip_val}|g" \
       -e "s|__PHP_VERSION__|${PHP_VERSION}|g" \
       -e "s|__PANEL_DIR__|${PANEL_DIR}|g" \
       -e "s|__SSL_CERT__|${cert_path}|g" \
@@ -419,7 +422,22 @@ apply_wings_perf_tuning() {
     if ($lanIp !== "") { $origins[] = "http://" . $lanIp; }
     $cfg["allowed_origins"] = array_values(array_unique($origins));
 
-    file_put_contents($path, Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2));
+    // Ensure sequence fields stay [] (YAML sequence) and NEVER become {} (YAML map) which crashes Wings on boot!
+    if (!isset($cfg["allowed_mounts"]) || !is_array($cfg["allowed_mounts"])) {
+      $cfg["allowed_mounts"] = [];
+    } else {
+      $cfg["allowed_mounts"] = array_values($cfg["allowed_mounts"]);
+    }
+    if (isset($cfg["docker"]["network"]["dns"]) && is_array($cfg["docker"]["network"]["dns"])) {
+      $cfg["docker"]["network"]["dns"] = array_values($cfg["docker"]["network"]["dns"]);
+    }
+
+    $flags = defined("Symfony\\Component\\Yaml\\Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE")
+      ? Symfony\Component\Yaml\Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE
+      : 0;
+    $dumped = Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2, $flags);
+    $dumped = preg_replace("/^(\\s*(?:allowed_mounts|allowed_origins|dns):\\s*)\\{\\}\\s*$/m", "$1[]", $dumped);
+    file_put_contents($path, $dumped);
   ' "$comp" "$app_url" "$lan_ip" "$local_remote" 2>/dev/null || true
   chmod 600 /etc/pterodactyl/config.yml
 }
@@ -807,9 +825,9 @@ cmd_configure_network() {
       key_path="${cert_path#*|}"
       cert_path="${cert_path%%|*}"
 
-      write_nginx_config ssl "${domain} _" "$cert_path" "$key_path" 0
+      write_nginx_config ssl "${domain}" "$cert_path" "$key_path" defer
       set_env_var APP_URL "https://${domain}"
-      set_env_var SESSION_SECURE_COOKIE "true"
+      set_env_var SESSION_SECURE_COOKIE "false"
       set_env_var TRUSTED_PROXIES "*"
       if [[ "$behind_proxy" == "1" ]]; then
         sync_hosts_loopback ""
@@ -830,7 +848,7 @@ cmd_configure_network() {
       ensure_cloudflared
       stop_tunnel
       sync_hosts_loopback ""
-      write_nginx_config http "_" "" "" 1 on
+      write_nginx_config http "_" "" "" 1 off
       rm -f "$TUNNEL_LOG"
       touch "$TUNNEL_LOG"
       cat > /etc/systemd/system/synptero-tunnel.service <<EOF
@@ -861,7 +879,7 @@ EOF
 
       local try_host="${try_url#https://}"
       set_env_var APP_URL "$try_url"
-      set_env_var SESSION_SECURE_COOKIE "true"
+      set_env_var SESSION_SECURE_COOKIE "false"
       set_env_var TRUSTED_PROXIES "*"
       # Sync Wings over the tunnel's HTTPS Port 443 WITHOUT overwriting game server allocation aliases
       sync_main_node_and_wings "$try_host" "https" "1" "443" "" "http://127.0.0.1" 0
@@ -879,7 +897,7 @@ EOF
       ensure_cloudflared
       stop_tunnel
       sync_hosts_loopback ""
-      write_nginx_config http "${domain} _" "" "" 0 on
+      write_nginx_config http "${domain} _" "" "" defer off
 
       mkdir -p "$STATE_DIR"
       printf 'TUNNEL_TOKEN=%s\n' "$token" > "$TUNNEL_ENV"
@@ -905,7 +923,7 @@ EOF
       systemctl enable --now synptero-tunnel
 
       set_env_var APP_URL "https://${domain}"
-      set_env_var SESSION_SECURE_COOKIE "true"
+      set_env_var SESSION_SECURE_COOKIE "false"
       set_env_var TRUSTED_PROXIES "*"
       sync_main_node_and_wings "$domain" "https" "1" "443" "$domain" "http://127.0.0.1" 1
       save_state_var FORWARDING_MODE "cloudflare-token"
@@ -966,10 +984,10 @@ EOF
         cert_path="${found_ssl#*|}"
         key_path="${cert_path#*|}"
         cert_path="${cert_path%%|*}"
-        write_nginx_config ssl "${p_host} _" "$cert_path" "$key_path" 0
+        write_nginx_config ssl "${p_host}" "$cert_path" "$key_path" defer
         sync_hosts_loopback "$p_host"
         set_env_var APP_URL "https://${domain}"
-        set_env_var SESSION_SECURE_COOKIE "true"
+        set_env_var SESSION_SECURE_COOKIE "false"
         set_env_var TRUSTED_PROXIES "*"
         sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host" "https://${p_host}" 1
         systemctl enable --now playit 2>/dev/null || true
@@ -982,9 +1000,9 @@ EOF
       else
         # Edge SSL mode (e.g. playit.plus Web Tunnel terminating valid SSL at edge -> local Port 80)
         sync_hosts_loopback ""
-        write_nginx_config http "_" "" "" 0 on
+        write_nginx_config http "_" "" "" defer off
         set_env_var APP_URL "https://${domain}"
-        set_env_var SESSION_SECURE_COOKIE "true"
+        set_env_var SESSION_SECURE_COOKIE "false"
         set_env_var TRUSTED_PROXIES "*"
         sync_main_node_and_wings "$p_host" "https" "1" "$p_port" "$p_host" "http://127.0.0.1" 1
         systemctl enable --now playit 2>/dev/null || true
@@ -1855,7 +1873,7 @@ EOF
   elif [[ "${FORWARDING_MODE:-ip-http}" == "domain-http" ]]; then
     write_nginx_config http "${cur_host} _" "" "" 1 off
   elif [[ "${FORWARDING_MODE:-ip-http}" == "playit-https" || "${FORWARDING_MODE:-ip-http}" == "cloudflare-quick" || "${FORWARDING_MODE:-ip-http}" == "cloudflare-token" ]]; then
-    write_nginx_config http "_" "" "" 1 on
+    write_nginx_config http "_" "" "" 1 off
   else
     write_nginx_config http "_" "" "" 1 off
   fi

@@ -404,54 +404,67 @@ apply_wings_perf_tuning() {
     $lanIp = $argv[3];
     $localRemote = $argv[4];
     if (!in_array($comp, ["none", "best_speed", "best_compression"], true)) { $comp = "best_speed"; }
-    $cfg = Symfony\Component\Yaml\Yaml::parseFile($path);
-    if (!is_array($cfg)) { exit(0); }
+    $cfg = Symfony\Component\Yaml\Yaml::parseFile($path, Symfony\Component\Yaml\Yaml::PARSE_OBJECT_FOR_MAP);
+    if (!is_object($cfg)) { exit(0); }
+
+    $ensureObj = function ($parent, string $key): \stdClass {
+      if (!isset($parent->{$key}) || !is_object($parent->{$key})) {
+        $parent->{$key} = new \stdClass();
+      }
+      return $parent->{$key};
+    };
 
     // Always bind Wings locally on 127.0.0.1:8080 (plain HTTP) whenever proxied through NGINX on port 80/443
     // so Wings NEVER collides with NGINX ports 80/443 and NEVER fails due to missing Wings TLS certs.
-    $port = (int)($cfg["api"]["port"] ?? 8080);
-    if ($port === 80 || $port === 443 || empty($cfg["api"]["ssl"]["enabled"])) {
-      $cfg["api"]["host"] = "127.0.0.1";
-      $cfg["api"]["port"] = 8080;
-      $cfg["api"]["ssl"]["enabled"] = false;
+    $api = $ensureObj($cfg, "api");
+    $ssl = $ensureObj($api, "ssl");
+    $port = (int)($api->port ?? 8080);
+    if ($port === 80 || $port === 443 || empty($ssl->enabled)) {
+      $api->host = "127.0.0.1";
+      $api->port = 8080;
+      $ssl->enabled = false;
     }
 
     // When NGINX is on Port 80 (HTTP or Edge-SSL tunnel), point Wings remote directly to local http://127.0.0.1
     // so Wings NEVER fails to boot if playit.gg / Cloudflare / external DNS is reconnecting!
     if ($localRemote !== "") {
-      $cfg["remote"] = $localRemote;
+      $cfg->remote = $localRemote;
     }
 
-    $cfg["api"]["upload_limit"] = max((int)($cfg["api"]["upload_limit"] ?? 100), 1024);
-    $cfg["system"]["disk_check_interval"] = 300;
-    $cfg["system"]["check_permissions_on_boot"] = false;
-    $cfg["system"]["sftp"]["max_connections_per_user"] = 64;
-    $cfg["system"]["backups"]["write_limit"] = 0;
-    $cfg["system"]["backups"]["compression_level"] = $comp;
-    $cfg["remote_query"]["timeout"] = 60;
-    $cfg["allow_cors_private_network"] = true;
+    $api->upload_limit = max((int)($api->upload_limit ?? 100), 1024);
+    $sys = $ensureObj($cfg, "system");
+    $sys->disk_check_interval = 300;
+    $sys->check_permissions_on_boot = false;
+    $sftp = $ensureObj($sys, "sftp");
+    $sftp->max_connections_per_user = 64;
+    $backups = $ensureObj($sys, "backups");
+    $backups->write_limit = 0;
+    $backups->compression_level = $comp;
+    $rq = $ensureObj($cfg, "remote_query");
+    $rq->timeout = 60;
+    $cfg->allow_cors_private_network = true;
 
     $origins = ["*"];
     if ($appUrl !== "") { array_unshift($origins, rtrim($appUrl, "/")); }
     if ($lanIp !== "") { $origins[] = "http://" . $lanIp; }
-    $cfg["allowed_origins"] = array_values(array_unique($origins));
+    $cfg->allowed_origins = array_values(array_unique($origins));
 
-    // Ensure sequence fields stay [] (YAML sequence) and NEVER become {} (YAML map) which crashes Wings on boot!
-    if (!isset($cfg["allowed_mounts"]) || !is_array($cfg["allowed_mounts"])) {
-      $cfg["allowed_mounts"] = [];
-    } else {
-      $cfg["allowed_mounts"] = array_values($cfg["allowed_mounts"]);
+    // Preserve exact Go Wings types: sequences MUST be [] (PHP array), maps MUST be {} (stdClass)
+    $cfg->allowed_mounts = is_array($cfg->allowed_mounts ?? null) ? array_values($cfg->allowed_mounts) : [];
+    if (isset($cfg->docker) && is_object($cfg->docker)) {
+      if (isset($cfg->docker->registries) && !is_object($cfg->docker->registries)) {
+        $cfg->docker->registries = new \stdClass();
+      }
+      if (isset($cfg->docker->network) && is_object($cfg->docker->network) && isset($cfg->docker->network->dns)) {
+        $cfg->docker->network->dns = is_array($cfg->docker->network->dns) ? array_values($cfg->docker->network->dns) : ["1.1.1.1", "1.0.0.1"];
+      }
     }
-    if (isset($cfg["docker"]["network"]["dns"]) && is_array($cfg["docker"]["network"]["dns"])) {
-      $cfg["docker"]["network"]["dns"] = array_values($cfg["docker"]["network"]["dns"]);
+    if (isset($sys->overhead) && is_object($sys->overhead) && isset($sys->overhead->override) && !is_object($sys->overhead->override)) {
+      $sys->overhead->override = new \stdClass();
     }
 
-    $flags = defined("Symfony\\Component\\Yaml\\Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE")
-      ? Symfony\Component\Yaml\Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE
-      : 0;
-    $dumped = Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2, $flags);
-    $dumped = preg_replace("/^(\\s*(?:allowed_mounts|allowed_origins|dns):\\s*)\\{\\}\\s*$/m", "$1[]", $dumped);
-    file_put_contents($path, $dumped);
+    $flags = Symfony\Component\Yaml\Yaml::DUMP_OBJECT_AS_MAP | Symfony\Component\Yaml\Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE;
+    file_put_contents($path, Symfony\Component\Yaml\Yaml::dump($cfg, 6, 2, $flags));
   ' "$comp" "$app_url" "$lan_ip" "$local_remote" 2>/dev/null || true
   chmod 600 /etc/pterodactyl/config.yml
 }

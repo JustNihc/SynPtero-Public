@@ -26,6 +26,17 @@
                     "order": 1,
                     "icon": "sliders-horizontal"
                 }
+            },
+            {
+                "id": "server-subdomains",
+                "area": "server",
+                "path": "subdomains",
+                "permission": "allocation.read",
+                "nav": {
+                    "label": "Subdomains",
+                    "order": 55,
+                    "icon": "globe"
+                }
             }
         ]
     }

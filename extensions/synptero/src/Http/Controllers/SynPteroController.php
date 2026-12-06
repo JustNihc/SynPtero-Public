@@ -1381,4 +1381,287 @@ class SynPteroController extends Controller
             'message' => "Deleted subdomain {$found['fqdn']}" . (! empty($found['dns_synced']) ? ' (Cloudflare DNS records removed).' : '.'),
         ]);
     }
+
+    // -------------------------------------------------------------------------
+    // Server-Area Subdomain Endpoints (/api/client/servers/{server}/extensions/synptero)
+    // -------------------------------------------------------------------------
+
+    private function resolveRouteServer(Request $request): Server
+    {
+        $bound = $request->attributes->get('server') ?? $request->route('server');
+        if ($bound instanceof Server) {
+            return $bound->loadMissing('allocation');
+        }
+        $key = (string) $bound;
+        $server = Server::query()
+            ->with('allocation')
+            ->where('uuidShort', $key)
+            ->orWhere('uuid', $key)
+            ->first();
+        abort_unless($server instanceof Server, 404, 'Server not found.');
+
+        return $server;
+    }
+
+    private function assertServerSubdomainWrite(Request $request, Server $server): void
+    {
+        /** @var User|null $user */
+        $user = $request->user();
+        abort_unless($user instanceof User, 403, 'Authentication required.');
+        if ($user->root_admin || (int) $server->owner_id === (int) $user->id) {
+            return;
+        }
+        abort_unless($user->can('allocation.update', $server), 403, 'You do not have permission to manage subdomains for this server.');
+    }
+
+    public function serverListSubdomains(Request $request): JsonResponse
+    {
+        $server = $this->resolveRouteServer($request);
+        $store = $this->readSubdomainStore();
+
+        $records = array_values(array_filter(
+            $store['records'],
+            fn (array $r): bool => (int) ($r['server_id'] ?? 0) === (int) $server->id
+        ));
+
+        $domains = array_map(fn (array $d): array => [
+            'domain' => (string) ($d['domain'] ?? ''),
+            'provider' => (string) ($d['provider'] ?? 'manual'),
+            'default_target' => (string) ($d['default_target'] ?? ''),
+        ], $store['domains']);
+
+        /** @var User|null $user */
+        $user = $request->user();
+
+        return new JsonResponse([
+            'is_admin' => (bool) ($user?->root_admin),
+            'server' => [
+                'id' => $server->id,
+                'name' => $server->name,
+                'short' => $server->uuidShort,
+                'port' => $server->allocation?->port,
+                'ip' => $server->allocation?->ip ?? '',
+                'ip_alias' => $server->allocation?->ip_alias ?? '',
+            ],
+            'domains' => $domains,
+            'records' => $records,
+        ]);
+    }
+
+    public function serverCreateSubdomain(Request $request): JsonResponse
+    {
+        $server = $this->resolveRouteServer($request);
+        $this->assertServerSubdomainWrite($request, $server);
+
+        $rawSub = strtolower(trim((string) $request->input('subdomain', '')));
+        $request->merge(['subdomain' => $rawSub]);
+
+        $data = $request->validate([
+            'subdomain' => ['required', 'string', 'min:1', 'max:63', 'regex:/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/'],
+            'domain' => ['required', 'string', 'max:253', 'regex:/^[a-z0-9.-]+\.[a-z]{2,}$/'],
+            'srv_type' => ['required', 'string', 'in:minecraft,teamspeak,fivem,none,custom'],
+            'custom_service' => ['nullable', 'string', 'max:40', 'regex:/^_?[a-z0-9-]+$/i'],
+            'custom_proto' => ['nullable', 'string', 'in:tcp,udp'],
+            'update_alias' => ['nullable', 'boolean'],
+        ]);
+
+        if (! $server->allocation) {
+            return new JsonResponse(['message' => 'This server has no primary allocation.'], 422);
+        }
+
+        $store = $this->readSubdomainStore();
+        $domainCfg = null;
+        foreach ($store['domains'] as $d) {
+            if (strtolower((string) ($d['domain'] ?? '')) === strtolower($data['domain'])) {
+                $domainCfg = $d;
+                break;
+            }
+        }
+        if (! $domainCfg) {
+            return new JsonResponse(['message' => 'Selected domain is not enabled by the panel administrator.'], 422);
+        }
+
+        $fqdn = $data['subdomain'] . '.' . strtolower($data['domain']);
+        foreach ($store['records'] as $rec) {
+            if (strtolower((string) ($rec['fqdn'] ?? '')) === $fqdn) {
+                return new JsonResponse(['message' => "Subdomain {$fqdn} is already in use."], 422);
+            }
+        }
+
+        $target = trim((string) ($domainCfg['default_target'] ?? ''));
+        if ($target === '') {
+            $target = (string) ($server->allocation->ip_alias ?: $server->allocation->ip);
+        }
+        if ($target === '' || $target === '0.0.0.0') {
+            return new JsonResponse(['message' => 'Domain has no default target IP/host configured yet. Ask an admin to set it in Admin -> SynPtero -> Subdomains.'], 422);
+        }
+
+        $recordType = filter_var($target, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) ? 'A' : 'CNAME';
+        $port = (int) $server->allocation->port;
+
+        $srvService = '';
+        $srvProto = '';
+        if ($data['srv_type'] === 'minecraft') {
+            $srvService = '_minecraft';
+            $srvProto = '_tcp';
+        } elseif ($data['srv_type'] === 'teamspeak') {
+            $srvService = '_ts3';
+            $srvProto = '_udp';
+        } elseif ($data['srv_type'] === 'fivem') {
+            $srvService = '_cfx';
+            $srvProto = '_udp';
+        } elseif ($data['srv_type'] === 'custom') {
+            $svc = strtolower(trim((string) ($data['custom_service'] ?? '')));
+            if ($svc === '') {
+                return new JsonResponse(['message' => 'Enter a custom SRV service name (e.g. _mumble).'], 422);
+            }
+            $srvService = str_starts_with($svc, '_') ? $svc : ('_' . $svc);
+            $srvProto = '_' . ($data['custom_proto'] ?? 'tcp');
+        }
+
+        $cfHostId = '';
+        $cfSrvId = '';
+        $dnsSynced = false;
+        $cfToken = $this->getCloudflareToken($store);
+        $zoneId = (string) ($domainCfg['zone_id'] ?? '');
+
+        if (($domainCfg['provider'] ?? '') === 'cloudflare' && $zoneId !== '' && $cfToken !== '') {
+            try {
+                $r1 = Http::withToken($cfToken)
+                    ->acceptJson()
+                    ->timeout(15)
+                    ->post("https://api.cloudflare.com/client/v4/zones/{$zoneId}/dns_records", [
+                        'type' => $recordType,
+                        'name' => $fqdn,
+                        'content' => $target,
+                        'ttl' => 120,
+                        'proxied' => false,
+                    ]);
+                $b1 = $r1->json();
+                if (! $r1->successful() || empty($b1['success'])) {
+                    $err = $b1['errors'][0]['message'] ?? ('HTTP ' . $r1->status());
+
+                    return new JsonResponse(['message' => "Cloudflare {$recordType} record failed: {$err}"], 422);
+                }
+                $cfHostId = (string) ($b1['result']['id'] ?? '');
+
+                if ($srvService !== '' && $srvProto !== '') {
+                    $srvName = "{$srvService}.{$srvProto}.{$fqdn}";
+                    $r2 = Http::withToken($cfToken)
+                        ->acceptJson()
+                        ->timeout(15)
+                        ->post("https://api.cloudflare.com/client/v4/zones/{$zoneId}/dns_records", [
+                            'type' => 'SRV',
+                            'name' => $srvName,
+                            'ttl' => 120,
+                            'data' => [
+                                'priority' => 0,
+                                'weight' => 5,
+                                'port' => $port,
+                                'target' => $fqdn,
+                            ],
+                        ]);
+                    $b2 = $r2->json();
+                    if (! $r2->successful() || empty($b2['success'])) {
+                        if ($cfHostId !== '') {
+                            Http::withToken($cfToken)->timeout(10)->delete("https://api.cloudflare.com/client/v4/zones/{$zoneId}/dns_records/{$cfHostId}");
+                        }
+                        $err = $b2['errors'][0]['message'] ?? ('HTTP ' . $r2->status());
+
+                        return new JsonResponse(['message' => "Cloudflare SRV record failed: {$err}"], 422);
+                    }
+                    $cfSrvId = (string) ($b2['result']['id'] ?? '');
+                }
+                $dnsSynced = true;
+            } catch (\Throwable $e) {
+                return new JsonResponse(['message' => 'Cloudflare API error: ' . $e->getMessage()], 422);
+            }
+        }
+
+        $aliasUpdated = false;
+        if (! isset($data['update_alias']) || ! empty($data['update_alias'])) {
+            $server->allocation->ip_alias = $fqdn;
+            $server->allocation->save();
+            $aliasUpdated = true;
+        }
+
+        $record = [
+            'id' => bin2hex(random_bytes(8)),
+            'server_id' => $server->id,
+            'server_name' => $server->name,
+            'server_short' => $server->uuidShort,
+            'allocation_id' => $server->allocation->id,
+            'subdomain' => $data['subdomain'],
+            'domain' => strtolower($data['domain']),
+            'fqdn' => $fqdn,
+            'record_type' => $recordType,
+            'target' => $target,
+            'port' => $port,
+            'srv_type' => $data['srv_type'],
+            'srv_name' => ($srvService !== '' && $srvProto !== '') ? "{$srvService}.{$srvProto}.{$fqdn}" : '',
+            'dns_synced' => $dnsSynced,
+            'zone_id' => $zoneId,
+            'cf_host_id' => $cfHostId,
+            'cf_srv_id' => $cfSrvId,
+            'alias_updated' => $aliasUpdated,
+            'created_at' => date('Y-m-d H:i:s'),
+        ];
+
+        $store['records'][] = $record;
+        $this->writeSubdomainStore($store);
+
+        $msg = $dnsSynced
+            ? "Subdomain {$fqdn} created and live in Cloudflare!"
+            : "Subdomain {$fqdn} saved and assigned to this server.";
+
+        return new JsonResponse(['message' => $msg, 'record' => $record]);
+    }
+
+    public function serverDeleteSubdomain(Request $request): JsonResponse
+    {
+        $server = $this->resolveRouteServer($request);
+        $this->assertServerSubdomainWrite($request, $server);
+
+        $data = $request->validate([
+            'id' => ['required', 'string', 'max:64'],
+        ]);
+
+        $store = $this->readSubdomainStore();
+        $found = null;
+        $remaining = [];
+        foreach ($store['records'] as $rec) {
+            if (($rec['id'] ?? '') === $data['id'] && (int) ($rec['server_id'] ?? 0) === (int) $server->id) {
+                $found = $rec;
+            } else {
+                $remaining[] = $rec;
+            }
+        }
+        if (! $found) {
+            return new JsonResponse(['message' => 'Subdomain not found on this server.'], 404);
+        }
+
+        $cfToken = $this->getCloudflareToken($store);
+        $zoneId = (string) ($found['zone_id'] ?? '');
+        if ($cfToken !== '' && $zoneId !== '') {
+            foreach ([(string) ($found['cf_srv_id'] ?? ''), (string) ($found['cf_host_id'] ?? '')] as $recId) {
+                if ($recId !== '') {
+                    try {
+                        Http::withToken($cfToken)->timeout(10)->delete("https://api.cloudflare.com/client/v4/zones/{$zoneId}/dns_records/{$recId}");
+                    } catch (\Throwable) {
+                        // best-effort Cloudflare cleanup
+                    }
+                }
+            }
+        }
+
+        if ($server->allocation && strtolower((string) $server->allocation->ip_alias) === strtolower((string) ($found['fqdn'] ?? ''))) {
+            $server->allocation->ip_alias = null;
+            $server->allocation->save();
+        }
+
+        $store['records'] = $remaining;
+        $this->writeSubdomainStore($store);
+
+        return new JsonResponse(['message' => "Deleted subdomain {$found['fqdn']}."]);
+    }
 }

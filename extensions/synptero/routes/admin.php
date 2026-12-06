@@ -16,6 +16,7 @@ Route::post('/users/{id}/role', [SynPteroController::class, 'updateUserRole']);
 Route::post('/users/{id}/delete', [SynPteroController::class, 'deleteUser']);
 Route::post('/settings', [SynPteroController::class, 'updateSettings']);
 Route::post('/mail', [SynPteroController::class, 'updateMail']);
+Route::post('/mail/test', [SynPteroController::class, 'testMail']);
 Route::post('/database-host', [SynPteroController::class, 'setupDatabaseHost']);
 Route::post('/database-credentials', [SynPteroController::class, 'rotateDbCredentials']);
 Route::post('/node-resources', [SynPteroController::class, 'updateNodeResources']);

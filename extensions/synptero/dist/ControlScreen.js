@@ -181,6 +181,7 @@ export default function ControlScreen() {
     const [mailEnc, setMailEnc] = useState('tls');
     const [mailFrom, setMailFrom] = useState('admin@example.com');
     const [mailFromName, setMailFromName] = useState('SynPtero');
+    const [testMailTo, setTestMailTo] = useState('');
 
     // Tab 3: Main Node & Ports
     const [aliasInput, setAliasInput] = useState('');
@@ -1188,8 +1189,8 @@ export default function ControlScreen() {
             ),
 
             h('div', { className: 'sp-card' },
-                h('h3', null, 'SMTP / Email Delivery Settings'),
-                h('p', { className: 'sp-desc' }, 'Configure outgoing email (password resets, server alerts) directly here instead of running p:environment:mail in SSH.'),
+                h('h3', null, 'SMTP / Email Delivery Settings (Subuser Invites & Password Resets)'),
+                h('p', { className: 'sp-desc' }, 'Configure outgoing SMTP so adding a subuser (Server → Users → Invite User) automatically emails them their login & password setup link. For Gmail, use smtp.gmail.com, port 587, TLS, and a 16-character Google App Password (not your normal Gmail password).'),
                 h('form', {
                     onSubmit: (e) => {
                         e.preventDefault();
@@ -1256,7 +1257,24 @@ export default function ControlScreen() {
                         )
                     ),
                     h('div', { className: 'sp-actions' },
-                        h('button', { type: 'submit', className: 'sp-btn', disabled: busy }, 'Save Mail Settings')
+                        h('button', { type: 'submit', className: 'sp-btn', disabled: busy }, 'Save Mail Settings'),
+                        h('input', {
+                            className: 'sp-input',
+                            type: 'email',
+                            value: testMailTo,
+                            placeholder: acctEmail || 'test@example.com',
+                            onChange: (e) => setTestMailTo(e.target.value),
+                            style: { maxWidth: '240px' },
+                        }),
+                        h('button', {
+                            type: 'button',
+                            className: 'sp-btn secondary',
+                            disabled: busy,
+                            onClick: () => runAction(
+                                () => http.post(`${API}/mail/test`, { to: (testMailTo || acctEmail || '').trim() }),
+                                'Test email sent!'
+                            ),
+                        }, 'Send Test Email')
                     )
                 )
             ),

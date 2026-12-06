@@ -1093,6 +1093,7 @@ cmd_update_mail() {
   valid_name "$from_name" || die "Invalid From name."
 
   set_env_var MAIL_MAILER "$mailer"
+  set_env_var MAIL_DRIVER "$mailer"
   set_env_var MAIL_HOST "$host"
   set_env_var MAIL_PORT "$port"
   set_env_var MAIL_USERNAME "$user"
@@ -1100,10 +1101,30 @@ cmd_update_mail() {
     set_env_var MAIL_PASSWORD "$pass"
   fi
   set_env_var MAIL_ENCRYPTION "${enc:-null}"
+  if [[ "$enc" == "ssl" ]]; then
+    set_env_var MAIL_SCHEME "smtps"
+  else
+    set_env_var MAIL_SCHEME "smtp"
+  fi
   set_env_var MAIL_FROM_ADDRESS "$from"
   set_env_var MAIL_FROM_NAME "$from_name"
+
+  # Clear stale DB settings::mail:* overrides so Pterodactyl uses these exact .env mail settings cleanly
+  cd "$PANEL_DIR"
+  php -r '
+    require "vendor/autoload.php";
+    $app = require "bootstrap/app.php";
+    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    try {
+      if (Illuminate\Support\Facades\Schema::hasTable("settings")) {
+        Illuminate\Support\Facades\DB::table("settings")->where("key", "like", "settings::mail:%")->delete();
+      }
+    } catch (\Throwable $e) {}
+  ' 2>/dev/null || true
+
   refresh_panel_cache
-  echo "Mail settings updated (${mailer} via ${host:-local}:${port})."
+  systemctl restart pteroq 2>/dev/null || true
+  echo "Mail settings saved & queue worker restarted (${mailer} via ${host:-local}:${port}). Click Send Test Email to verify delivery!"
 }
 
 # -----------------------------------------------------------------------------

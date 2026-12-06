@@ -10,6 +10,7 @@ use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\Rule;
 use Pterodactyl\Contracts\Users\CreatesUsers;
 use Pterodactyl\Models\Allocation;
@@ -453,6 +454,40 @@ class SynPteroController extends Controller
         }
 
         return new JsonResponse(['message' => $res['output'] ?: 'Mail settings updated.']);
+    }
+
+    public function testMail(Request $request): JsonResponse
+    {
+        abort_unless($request->user()?->root_admin, 403, 'Root administrator required.');
+        $data = $request->validate([
+            'to' => ['nullable', 'email', 'max:191'],
+        ]);
+        $to = trim((string) ($data['to'] ?? ''));
+        if ($to === '') {
+            $to = (string) ($request->user()?->email ?? '');
+        }
+        if ($to === '') {
+            return new JsonResponse(['message' => 'Please enter a destination email address.'], 422);
+        }
+
+        try {
+            $appName = (string) config('app.name', 'SynPtero');
+            $appUrl = (string) config('app.url', '');
+            Mail::raw(
+                "Hello!\n\nThis is a test email from {$appName} ({$appUrl}).\nYour SMTP configuration is working — subuser invitations, login setup links, and password resets will deliver properly.",
+                function ($message) use ($to, $appName): void {
+                    $message->to($to)->subject("{$appName} — Test Email (SMTP Verified)");
+                }
+            );
+        } catch (\Throwable $e) {
+            return new JsonResponse([
+                'message' => 'SMTP test failed: ' . $e->getMessage(),
+            ], 422);
+        }
+
+        return new JsonResponse([
+            'message' => "Test email sent to {$to}! Check your inbox (and spam folder) — subuser invite emails are ready.",
+        ]);
     }
 
     public function setupDatabaseHost(Request $request): JsonResponse
